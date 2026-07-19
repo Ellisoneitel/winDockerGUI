@@ -1,0 +1,53 @@
+# Dependencies and generated build output.
+/node_modules/
+/dist/
+/artifacts/
+/src-tauri/target/
+/toolchains/
+/.cargo/
+/.rustup/
+/.sysroot/
+
+# Runtime state is deliberately kept out of source control.
+/instances/*
+!/instances/.gitkeep
+
+# Local configuration and credentials.
+.env
+.env.*
+!.env.example
+credentials.json
+credentials.env
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Windows media, installers, virtual disks, and snapshots must never enter Git.
+*.iso
+*.msix
+*.appx
+*.appxbundle
+*.msi
+*.exe
+*.dmg
+*.ova
+*.ovf
+*.qcow2
+*.vhd
+*.vhdx
+*.vmdk
+*.img
+*.raw
+*.tar.gz
+*.tar.zst
+*.partial
+
+# Packaged releases belong in GitHub Releases, not repository history.
+*.AppImage
+*.deb
+*.rpm
+
+# Local noise.
+*.log
+.DS_Store
