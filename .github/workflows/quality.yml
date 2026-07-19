@@ -14,14 +14,40 @@ concurrency:
 
 jobs:
   repository-safety:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Reject VM media, secrets, and oversized files
-        run: bash ./scripts/check-repository.sh
+        run: ./scripts/check-repository.sh
 
-  frontend:
-    runs-on: ubuntu-latest
+  application-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Frontend, desktop core, and server control-plane tests
+        run: docker build --file build/Dockerfile --target test .
+
+  deployment-images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate deployment configuration
+        run: |
+          bash -n deploy/bootstrap-private.sh deploy/network-guard/entrypoint.sh deploy/network-guard/healthcheck.sh
+          docker compose --env-file deploy/.env.example -f deploy/compose.yaml config --quiet
+      - name: Build production controller
+        run: docker build --file deploy/controller.Dockerfile --tag windocker/controller:ci .
+      - name: Exercise the packaged controller
+        run: ./scripts/test-controller-image.sh windocker/controller:ci
+      - name: Build network guard
+        run: docker build --file deploy/network-guard/Dockerfile --tag windocker/network-guard:ci deploy/network-guard
+      - name: Exercise network guard rules in an isolated namespace
+        run: ./scripts/test-network-guard.sh windocker/network-guard:ci
+
+  dependency-audit:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,17 +55,4 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm test
-      - run: npm run build:web
       - run: npm audit --audit-level=high
-
-  rust-core:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Test storage, Docker, and snapshot core
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --no-default-features --locked

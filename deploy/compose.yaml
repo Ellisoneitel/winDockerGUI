@@ -1,0 +1,192 @@
+name: windocker-control
+
+services:
+  controller:
+    build:
+      context: ..
+      dockerfile: deploy/controller.Dockerfile
+    image: windocker/controller:local
+    container_name: windocker-controller
+    restart: unless-stopped
+    environment:
+      WINDOCKER_LISTEN: 0.0.0.0:3000
+      WINDOCKER_DATA_ROOT: ${WINDOCKER_DATA_ROOT:?set WINDOCKER_DATA_ROOT}
+      WINDOCKER_INSTANCES_ROOT: ${WINDOCKER_DATA_ROOT:?set WINDOCKER_DATA_ROOT}/instances
+      WINDOCKER_PUBLIC_BASE: https://${WINDOCKER_HOSTNAME:?set WINDOCKER_HOSTNAME}
+      WINDOCKER_SECURE_COOKIE: "true"
+      WINDOCKER_REQUIRE_NETWORK_GUARD: "true"
+      WINDOCKER_MASTER_KEY: ${WINDOCKER_MASTER_KEY:?set WINDOCKER_MASTER_KEY}
+      WINDOCKER_BOOTSTRAP_USERNAME: ${WINDOCKER_BOOTSTRAP_USERNAME:-}
+      WINDOCKER_BOOTSTRAP_PASSWORD: ${WINDOCKER_BOOTSTRAP_PASSWORD:-}
+      GUACAMOLE_JSON_SECRET: ${GUACAMOLE_JSON_SECRET:?set GUACAMOLE_JSON_SECRET}
+      GUACAMOLE_INTERNAL_URL: http://guacamole:8080/guacamole
+      GUACAMOLE_PUBLIC_URL: https://${WINDOCKER_HOSTNAME:?set WINDOCKER_HOSTNAME}/guacamole
+      RUST_LOG: ${RUST_LOG:-windocker_gui_lib=info,tower_http=info}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # This must be the identical absolute path inside and outside the controller.
+      - ${WINDOCKER_DATA_ROOT:?set WINDOCKER_DATA_ROOT}:${WINDOCKER_DATA_ROOT:?set WINDOCKER_DATA_ROOT}
+    devices:
+      - /dev/kvm:/dev/kvm
+    networks:
+      - control
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: windocker-control
+      traefik.http.routers.windocker.rule: Host(`${WINDOCKER_HOSTNAME:?set WINDOCKER_HOSTNAME}`)
+      traefik.http.routers.windocker.entrypoints: websecure
+      traefik.http.routers.windocker.tls: "true"
+      traefik.http.services.windocker.loadbalancer.server.port: "3000"
+    healthcheck:
+      test: ["CMD-SHELL", "docker version >/dev/null && curl --fail --silent http://127.0.0.1:3000/api/v1/healthz | grep -q '\"status\":\"ready\"'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      guacamole:
+        condition: service_started
+      network-guard:
+        condition: service_healthy
+
+  guacamole:
+    image: guacamole/guacamole:1.6.0@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40
+    container_name: windocker-guacamole
+    restart: unless-stopped
+    environment:
+      GUACD_HOSTNAME: guacd
+      GUACD_PORT: "4822"
+      JSON_ENABLED: "true"
+      JSON_SECRET_KEY: ${GUACAMOLE_JSON_SECRET:?set GUACAMOLE_JSON_SECRET}
+      WEBAPP_CONTEXT: guacamole
+      REMOTE_IP_VALVE_ENABLED: "true"
+    networks:
+      - control
+      - stream
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: windocker-control
+      traefik.http.routers.guacamole.rule: Host(`${WINDOCKER_HOSTNAME:?set WINDOCKER_HOSTNAME}`) && PathPrefix(`/guacamole`)
+      traefik.http.routers.guacamole.entrypoints: websecure
+      traefik.http.routers.guacamole.tls: "true"
+      traefik.http.routers.guacamole.priority: "100"
+      traefik.http.services.guacamole.loadbalancer.server.port: "8080"
+    depends_on:
+      guacd:
+        condition: service_started
+
+  guacd:
+    image: guacamole/guacd:1.6.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f
+    container_name: windocker-guacd
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: info
+    networks:
+      - stream
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+
+  network-guard:
+    build:
+      context: network-guard
+    image: windocker/network-guard:local
+    container_name: windocker-network-guard
+    restart: unless-stopped
+    network_mode: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run:size=8m
+      - /tmp:size=8m
+    environment:
+      GUARD_INTERVAL_SECONDS: "3"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  socket-proxy:
+    image: ghcr.io/tecnativa/docker-socket-proxy:v0.4.2@sha256:1f3a6f303320723d199d2316a3e82b2e2685d86c275d5e3deeaf182573b47476
+    container_name: windocker-socket-proxy
+    restart: unless-stopped
+    environment:
+      CONTAINERS: "1"
+      NETWORKS: "1"
+      INFO: "1"
+      EVENTS: "1"
+      PING: "1"
+      VERSION: "1"
+      POST: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - socket
+    read_only: true
+    tmpfs:
+      - /run:size=16m
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+
+  ingress:
+    image: traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2
+    container_name: windocker-ingress
+    restart: unless-stopped
+    command:
+      - --api.dashboard=false
+      - --entrypoints.websecure.address=:443
+      - --providers.docker=true
+      - --providers.docker.endpoint=tcp://socket-proxy:2375
+      - --providers.docker.exposedbydefault=false
+      - --providers.file.filename=/etc/traefik/dynamic/tls.yaml
+      - --providers.file.watch=true
+      - --accesslog=true
+      - --log.level=INFO
+    ports:
+      - ${WINDOCKER_BIND_ADDRESS:-0.0.0.0}:443:443
+    volumes:
+      - ./dynamic:/etc/traefik/dynamic:ro
+      - ./certs:/etc/traefik/certs:ro
+    networks:
+      - control
+      - socket
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      socket-proxy:
+        condition: service_started
+
+networks:
+  control:
+    name: windocker-control
+    internal: true
+  stream:
+    name: windocker-stream
+    internal: true
+  socket:
+    name: windocker-socket
+    internal: true

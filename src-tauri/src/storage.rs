@@ -699,23 +699,25 @@ pub fn allocated_directory_size(path: &Path) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        return WalkDir::new(path)
+        WalkDir::new(path)
             .follow_links(false)
             .into_iter()
             .filter_map(Result::ok)
             .filter_map(|entry| entry.metadata().ok())
             .map(|metadata| metadata.blocks().saturating_mul(512))
-            .fold(0_u64, u64::saturating_add);
+            .fold(0_u64, u64::saturating_add)
     }
     #[cfg(not(unix))]
-    return WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.metadata().ok())
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| metadata.len())
-        .fold(0_u64, u64::saturating_add);
+    {
+        WalkDir::new(path)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .fold(0_u64, u64::saturating_add)
+    }
 }
 
 pub fn human_bytes(bytes: u64) -> String {
@@ -766,7 +768,7 @@ mod tests {
         let destination = directory.path().join("Payload");
         fs::create_dir_all(source.join("tools")).unwrap();
         fs::create_dir_all(&destination).unwrap();
-        fs::write(source.join("Codex.msix"), b"installer").unwrap();
+        fs::write(source.join("Example.msix"), b"installer").unwrap();
         fs::write(source.join("tools/readme.txt"), b"instructions").unwrap();
 
         let (count, bytes, hash) = copy_payload_folder(&source, &destination, |_| {}).unwrap();
@@ -774,7 +776,7 @@ mod tests {
         assert_eq!(bytes, 21);
         assert_eq!(hash.len(), 64);
         assert_eq!(
-            fs::read(destination.join("Codex.msix")).unwrap(),
+            fs::read(destination.join("Example.msix")).unwrap(),
             b"installer"
         );
         assert!(destination.join("tools/readme.txt").is_file());

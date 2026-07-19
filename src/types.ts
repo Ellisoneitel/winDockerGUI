@@ -119,6 +119,11 @@ export interface SnapshotMetadata {
   archiveFormat: "tarGzip" | "tarZstd";
   compressionLevel?: number;
   sourceAllocatedBytes: number;
+  owner: "admin" | "fellow";
+  protected: boolean;
+  fellowVisible: boolean;
+  createdBy: string;
+  credentialRevision?: string;
 }
 
 export interface AbandonedSnapshotPartial {

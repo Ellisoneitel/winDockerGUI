@@ -273,10 +273,7 @@ fn list_snapshot_partials(
 ) -> Result<Vec<AbandonedSnapshotPartial>, String> {
     let root = current_root(&state);
     let operation = instance_operation(state.inner(), &instance_id);
-    let active = match operation.try_lock() {
-        Ok(_) => false,
-        Err(_) => true,
-    };
+    let active = operation.try_lock().is_err();
     command_result(
         storage::instance_path(&root, &instance_id)
             .and_then(|path| snapshots::list_partials(&path))
@@ -380,11 +377,10 @@ fn rename_snapshot(
     let _instance_operation = instance_operation.lock().unwrap();
     let root = current_root(&state);
     command_result(
-        storage::instance_path(&root, &instance_id)
-            .and_then(|path| {
-                let _instance_lock = storage::lock_instance(&path)?;
-                snapshots::rename(&path, &snapshot_id, &name, &note)
-            }),
+        storage::instance_path(&root, &instance_id).and_then(|path| {
+            let _instance_lock = storage::lock_instance(&path)?;
+            snapshots::rename(&path, &snapshot_id, &name, &note)
+        }),
     )
 }
 
@@ -398,11 +394,10 @@ fn delete_snapshot(
     let _instance_operation = instance_operation.lock().unwrap();
     let root = current_root(&state);
     command_result(
-        storage::instance_path(&root, &instance_id)
-            .and_then(|path| {
-                let _instance_lock = storage::lock_instance(&path)?;
-                snapshots::delete(&path, &snapshot_id)
-            }),
+        storage::instance_path(&root, &instance_id).and_then(|path| {
+            let _instance_lock = storage::lock_instance(&path)?;
+            snapshots::delete(&path, &snapshot_id)
+        }),
     )
 }
 
@@ -415,10 +410,12 @@ fn delete_snapshot_partial(
     let instance_operation = instance_operation(state.inner(), &instance_id);
     let _instance_operation = instance_operation.lock().unwrap();
     let root = current_root(&state);
-    command_result(storage::instance_path(&root, &instance_id).and_then(|path| {
-        let _instance_lock = storage::lock_instance(&path)?;
-        snapshots::delete_partial(&path, &partial_id)
-    }))
+    command_result(
+        storage::instance_path(&root, &instance_id).and_then(|path| {
+            let _instance_lock = storage::lock_instance(&path)?;
+            snapshots::delete_partial(&path, &partial_id)
+        }),
+    )
 }
 
 #[tauri::command]

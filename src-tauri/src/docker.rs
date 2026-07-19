@@ -6,6 +6,8 @@ use crate::{
     },
     storage::{self, atomic_write},
 };
+#[cfg(any(feature = "server", test))]
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -153,7 +155,10 @@ fn docker_access_detail(
     if raw_error.is_empty() {
         "Docker Engine could not be queried. Check that the daemon is running and that this application can access its socket.".into()
     } else {
-        format!("Docker Engine check failed: {}", raw_error.lines().next().unwrap_or("unknown error"))
+        format!(
+            "Docker Engine check failed: {}",
+            raw_error.lines().next().unwrap_or("unknown error")
+        )
     }
 }
 
@@ -338,6 +343,145 @@ services:
     )
 }
 
+/// Rewrites only the Compose topology for dispatcher mode. Credentials and media stay
+/// inside the instance directory; no guest port is published on the Linux host.
+#[cfg(any(feature = "server", test))]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub fn write_dispatcher_runtime_files(
+    instance_path: &Path,
+    config: &InstanceConfig,
+) -> AppResult<()> {
+    let compose = dispatcher_compose_yaml(config);
+    atomic_write(
+        &instance_path.join(storage::COMPOSE_FILE),
+        compose.as_bytes(),
+        false,
+    )
+}
+
+#[cfg(any(feature = "server", test))]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub fn dispatcher_relay_host(config: &InstanceConfig, protocol: &str) -> AppResult<String> {
+    if !matches!(protocol, "rdp" | "vnc") {
+        return Err(AppError::Validation(
+            "desktop protocol must be rdp or vnc".into(),
+        ));
+    }
+    let short = config.id.split('-').next().unwrap_or("instance");
+    Ok(format!("windocker-{protocol}-{short}"))
+}
+
+#[cfg(any(feature = "server", test))]
+pub fn dispatcher_compose_yaml(config: &InstanceConfig) -> String {
+    let short = config.id.split('-').next().unwrap_or("instance");
+    let bridge_name = format!("wd{}", short.chars().take(11).collect::<String>());
+    let vm_network = format!("windocker-vm-{short}");
+    let rdp_relay = format!("windocker-rdp-{short}");
+    let vnc_relay = format!("windocker-vnc-{short}");
+    format!(
+        r#"name: {project}
+services:
+  windows:
+    image: {image}
+    container_name: {container}
+    restart: "no"
+    stop_grace_period: 2m
+    environment:
+      VERSION: "11"
+      CPU_CORES: "${{CPU_CORES}}"
+      RAM_SIZE: "${{RAM_SIZE}}"
+      DISK_SIZE: "${{DISK_SIZE}}"
+      LANGUAGE: "English"
+      REGION: "en-US"
+      KEYBOARD: "en-US"
+      MANUAL: "N"
+      VERIFY: "Y"
+      RAM_CHECK: "Y"
+      ALLOCATE: "N"
+      BALLOONING: "N"
+      PROTECT: "N"
+    env_file:
+      - ./credentials.env
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      vm:
+    volumes:
+      - ./windows:/storage
+      - ./media/windows.iso:/boot.iso:ro
+      - ./oem:/oem:ro
+    labels:
+      com.windocker.managed: "true"
+      com.windocker.instance: "{instance_id}"
+      com.windocker.role: "guest"
+
+  rdp-relay:
+    image: alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e
+    container_name: {rdp_relay}
+    restart: "no"
+    command: ["tcp-listen:3389,fork,reuseaddr", "tcp-connect:windows:3389"]
+    depends_on:
+      - windows
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      vm:
+      stream:
+    labels:
+      com.windocker.managed: "true"
+      com.windocker.instance: "{instance_id}"
+      com.windocker.role: "rdp-relay"
+
+  vnc-relay:
+    image: alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e
+    container_name: {vnc_relay}
+    restart: "no"
+    command: ["tcp-listen:5900,fork,reuseaddr", "tcp-connect:windows:5900"]
+    depends_on:
+      - windows
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      vm:
+      stream:
+    labels:
+      com.windocker.managed: "true"
+      com.windocker.instance: "{instance_id}"
+      com.windocker.role: "vnc-relay"
+
+networks:
+  vm:
+    name: {vm_network}
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: {bridge_name}
+    enable_ipv6: false
+    labels:
+      com.windocker.managed: "true"
+      com.windocker.instance: "{instance_id}"
+      com.windocker.role: "guest-egress"
+  stream:
+    name: windocker-stream
+    external: true
+"#,
+        project = config.compose_project,
+        image = DOCKUR_IMAGE,
+        container = config.container_name,
+        instance_id = config.id,
+    )
+}
+
 pub fn runtime_state(_instance_path: &Path, config: &InstanceConfig) -> (RuntimeState, String) {
     let output = Command::new("docker")
         .args([
@@ -386,6 +530,42 @@ pub fn runtime_state(_instance_path: &Path, config: &InstanceConfig) -> (Runtime
             format!("Could not inspect Docker: {error}"),
         ),
     }
+}
+
+/// Returns the current container start time. Callers should first confirm that the
+/// runtime is running because Docker retains the last start timestamp after a stop.
+#[cfg(any(feature = "server", test))]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub fn runtime_started_at(config: &InstanceConfig) -> AppResult<Option<DateTime<Utc>>> {
+    let output = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{.State.StartedAt}}",
+            &config.container_name,
+        ])
+        .output()
+        .map_err(|error| AppError::Docker(format!("could not inspect VM start time: {error}")))?;
+    if !output.status.success() {
+        let detail = combined_output(&output);
+        if is_missing_object_error(&detail) {
+            return Ok(None);
+        }
+        return Err(AppError::Docker(format!(
+            "could not inspect VM start time: {detail}"
+        )));
+    }
+    parse_started_at(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+#[cfg(any(feature = "server", test))]
+fn parse_started_at(value: &str) -> AppResult<Option<DateTime<Utc>>> {
+    if value.is_empty() || value.starts_with("0001-01-01") {
+        return Ok(None);
+    }
+    DateTime::parse_from_rfc3339(value)
+        .map(|timestamp| Some(timestamp.with_timezone(&Utc)))
+        .map_err(|_| AppError::Config("Docker returned an invalid VM start timestamp".into()))
 }
 
 pub fn start(instance_path: &Path, config: &InstanceConfig) -> AppResult<InstanceEventResult> {
@@ -600,6 +780,18 @@ mod tests {
     }
 
     #[test]
+    fn dispatcher_topology_publishes_no_guest_ports_and_uses_reduced_relays() {
+        let config = test_config();
+        let yaml = dispatcher_compose_yaml(&config);
+        assert!(!yaml.contains("\n    ports:"));
+        assert!(yaml.contains("restart: \"no\""));
+        assert!(yaml.contains("name: windocker-stream"));
+        assert!(yaml.contains("cap_drop:\n      - ALL"));
+        assert!(yaml.contains("com.windocker.role: \"guest\""));
+        assert!(yaml.contains("enable_ipv6: false"));
+    }
+
+    #[test]
     fn credentials_are_private_and_not_written_to_compose_yaml() {
         let directory = tempfile::tempdir().unwrap();
         let config = test_config();
@@ -697,6 +889,15 @@ mod tests {
         assert!(!is_missing_object_error(
             "permission denied while trying to connect to the docker API"
         ));
+    }
+
+    #[test]
+    fn parses_docker_start_timestamps_and_empty_state() {
+        assert!(parse_started_at("0001-01-01T00:00:00Z").unwrap().is_none());
+        let parsed = parse_started_at("2026-07-19T14:15:16.123456789Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.to_rfc3339(), "2026-07-19T14:15:16.123456789+00:00");
     }
 
     fn test_config() -> InstanceConfig {
