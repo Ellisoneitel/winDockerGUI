@@ -11,6 +11,7 @@
 # Runtime state is deliberately kept out of source control.
 /instances/*
 !/instances/.gitkeep
+/deploy/certs/
 
 # Local configuration and credentials.
 .env

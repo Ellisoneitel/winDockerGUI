@@ -27,13 +27,15 @@ COPY src-tauri/build.rs ./src-tauri/build.rs
 RUN mkdir -p src-tauri/src \
     && printf 'pub fn placeholder() {}\n' > src-tauri/src/lib.rs \
     && printf 'fn main() {}\n' > src-tauri/src/main.rs \
-    && cargo fetch --manifest-path src-tauri/Cargo.toml
+    && cargo fetch --locked --manifest-path src-tauri/Cargo.toml
 
 FROM dependencies AS test
 COPY . .
 RUN npm test
 RUN --mount=type=cache,id=windocker-test-target,target=/app/src-tauri/target \
-    cargo test --manifest-path src-tauri/Cargo.toml
+    cargo test --locked --manifest-path src-tauri/Cargo.toml
+RUN --mount=type=cache,id=windocker-test-target,target=/app/src-tauri/target \
+    cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features server --lib --bin windocker-server
 
 FROM dependencies AS bundle
 COPY . .

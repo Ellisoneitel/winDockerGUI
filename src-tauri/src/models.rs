@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_DISK_GB: u16 = 64;
 pub const MIN_DISK_GB: u16 = 64;
 pub const MAX_DISK_GB: u16 = 2048;
@@ -151,6 +151,33 @@ pub struct SnapshotMetadata {
     pub compression_level: Option<i32>,
     #[serde(default)]
     pub source_allocated_bytes: u64,
+    #[serde(default)]
+    pub owner: SnapshotOwner,
+    #[serde(default = "default_true")]
+    pub protected: bool,
+    #[serde(default)]
+    pub fellow_visible: bool,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub credential_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SnapshotOwner {
+    Admin,
+    Fellow,
+}
+
+impl Default for SnapshotOwner {
+    fn default() -> Self {
+        Self::Admin
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -195,6 +222,19 @@ pub struct RestoreSnapshotRequest {
     pub snapshot_id: String,
     #[serde(default)]
     pub restart_after: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackMetadata {
+    pub id: String,
+    pub instance_id: String,
+    pub created_at: String,
+    pub source_snapshot_id: String,
+    #[serde(default)]
+    pub credential_revision: Option<String>,
+    #[serde(default)]
+    pub created_by: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -3,7 +3,8 @@ use crate::{
     error::{AppError, AppResult},
     models::{
         AbandonedSnapshotPartial, CreateSnapshotRequest, InstanceConfig, RestoreSnapshotRequest,
-        RuntimeState, SnapshotArchiveFormat, SnapshotMetadata, SNAPSHOT_SCHEMA_VERSION,
+        RollbackMetadata, RuntimeState, SnapshotArchiveFormat, SnapshotMetadata, SnapshotOwner,
+        SNAPSHOT_SCHEMA_VERSION,
     },
     storage,
 };
@@ -143,11 +144,7 @@ pub fn delete_partial(instance_path: &Path, partial_id: &str) -> AppResult<()> {
         )));
     }
     fs::remove_file(&path).map_err(|error| AppError::io(&path, error))?;
-    let _ = storage::append_audit(
-        instance_path,
-        "snapshot-partial-deleted",
-        partial_id,
-    );
+    let _ = storage::append_audit(instance_path, "snapshot-partial-deleted", partial_id);
     Ok(())
 }
 
@@ -250,6 +247,11 @@ where
             archive_format: SnapshotArchiveFormat::TarZstd,
             compression_level: Some(ZSTD_LEVEL),
             source_allocated_bytes: allocated,
+            owner: SnapshotOwner::Admin,
+            protected: true,
+            fellow_visible: false,
+            created_by: "desktop".into(),
+            credential_revision: None,
         };
         storage::write_snapshot(&directory.join(format!("{snapshot_id}.json")), &snapshot)?;
         let _ = storage::append_audit(
@@ -271,7 +273,7 @@ where
         let _ = fs::remove_file(&archive);
     }
 
-    let should_restart = was_running && (request.restart_after || archive_result.is_err());
+    let should_restart = was_running && request.restart_after;
     if should_restart {
         progress(SnapshotProgress::simple(
             "restarting",
@@ -344,13 +346,65 @@ pub fn delete(instance_path: &Path, snapshot_id: &str) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "server")]
+pub fn update_metadata(
+    instance_path: &Path,
+    snapshot_id: &str,
+    owner: SnapshotOwner,
+    protected: bool,
+    fellow_visible: bool,
+    created_by: &str,
+    credential_revision: Option<String>,
+) -> AppResult<SnapshotMetadata> {
+    validate_snapshot_id(snapshot_id)?;
+    let metadata_path = instance_path
+        .join("snapshots")
+        .join(format!("{snapshot_id}.json"));
+    if !metadata_path.is_file() {
+        return Err(AppError::SnapshotNotFound(snapshot_id.into()));
+    }
+    let mut snapshot = storage::read_snapshot(&metadata_path)?;
+    snapshot.schema_version = SNAPSHOT_SCHEMA_VERSION;
+    snapshot.owner = owner;
+    snapshot.protected = protected;
+    snapshot.fellow_visible = fellow_visible;
+    snapshot.created_by = created_by.to_string();
+    snapshot.credential_revision = credential_revision;
+    storage::write_snapshot(&metadata_path, &snapshot)?;
+    Ok(snapshot)
+}
+
 pub fn restore<F>(
     instance_path: &Path,
     config: &InstanceConfig,
     request: &RestoreSnapshotRequest,
     cancellation: &CancellationToken,
-    mut progress: F,
+    progress: F,
 ) -> AppResult<()>
+where
+    F: FnMut(SnapshotProgress),
+{
+    restore_preserving_rollback(
+        instance_path,
+        config,
+        request,
+        None,
+        "desktop",
+        cancellation,
+        progress,
+    )
+    .map(|_| ())
+}
+
+pub fn restore_preserving_rollback<F>(
+    instance_path: &Path,
+    config: &InstanceConfig,
+    request: &RestoreSnapshotRequest,
+    current_credential_revision: Option<String>,
+    created_by: &str,
+    cancellation: &CancellationToken,
+    mut progress: F,
+) -> AppResult<RollbackMetadata>
 where
     F: FnMut(SnapshotProgress),
 {
@@ -374,6 +428,26 @@ where
         return Err(AppError::SnapshotNotFound(format!(
             "{} (archive missing)",
             request.snapshot_id
+        )));
+    }
+
+    // Extraction needs a second disk tree alongside the current one until the
+    // atomic rename. New metadata records actual allocated source bytes. Very old
+    // metadata lacks that value, so reserve the full configured virtual capacity
+    // rather than risking a host-wide ENOSPC condition during restore.
+    let restore_bytes = if snapshot.source_allocated_bytes > 0 {
+        snapshot.source_allocated_bytes
+    } else {
+        u64::from(snapshot.disk_gb) * 1024 * 1024 * 1024
+    };
+    let required = restore_bytes.saturating_add(512 * 1024 * 1024);
+    let free =
+        fs2::available_space(instance_path).map_err(|error| AppError::io(instance_path, error))?;
+    if free < required {
+        return Err(AppError::Validation(format!(
+            "not enough free host storage for a safe restore (need about {}, have {})",
+            storage::human_bytes(required),
+            storage::human_bytes(free)
         )));
     }
 
@@ -444,22 +518,37 @@ where
             false,
         ));
         let current = instance_path.join("windows");
-        let rollback_directory = instance_path.join("rollbacks").join(format!(
-            "{}-{}",
-            Utc::now().format("%Y%m%dT%H%M%SZ"),
-            snapshot.id
-        ));
+        let rollback = RollbackMetadata {
+            id: Uuid::new_v4().to_string(),
+            instance_id: config.id.clone(),
+            created_at: Utc::now().to_rfc3339(),
+            source_snapshot_id: snapshot.id.clone(),
+            credential_revision: current_credential_revision.clone(),
+            created_by: created_by.to_string(),
+        };
+        let rollback_directory = instance_path.join("rollbacks").join(&rollback.id);
         fs::create_dir_all(&rollback_directory)
             .map_err(|error| AppError::io(&rollback_directory, error))?;
         let rollback_disk = rollback_directory.join("windows");
-        if current.exists() {
-            fs::rename(&current, &rollback_disk)
-                .map_err(|error| AppError::io(&current, error))?;
+        if !current.is_dir() {
+            let _ = fs::remove_dir_all(&rollback_directory);
+            return Err(AppError::InvalidState(
+                "the current Windows disk directory is missing".into(),
+            ));
+        }
+        // Commit recovery metadata before changing either disk path. Once the
+        // first rename happens, no later fallible metadata write can strand an
+        // otherwise recoverable disk without a rollback description.
+        storage::atomic_json(&rollback_directory.join("rollback.json"), &rollback)?;
+        if let Err(error) = fs::rename(&current, &rollback_disk) {
+            let _ = fs::remove_dir_all(&rollback_directory);
+            return Err(AppError::io(&current, error));
         }
         if let Err(error) = fs::rename(&extracted, &current) {
             if rollback_disk.exists() {
                 let _ = fs::rename(&rollback_disk, &current);
             }
+            let _ = fs::remove_dir_all(&rollback_directory);
             return Err(AppError::io(&current, error));
         }
         let _ = fs::remove_dir_all(&restore_tmp);
@@ -469,13 +558,16 @@ where
             "snapshot-restored",
             &format!("{} ({})", snapshot.name, snapshot.id),
         );
-        Ok(())
+        Ok(rollback)
     })();
 
     if restore_result.is_err() {
         let _ = fs::remove_dir_all(&restore_tmp);
     }
-    let should_restart = was_running || (restore_result.is_ok() && request.restart_after);
+    // A successful restore deliberately remains stopped so the restored disk can be
+    // inspected or explicitly undone before it is booted. The legacy restart flag is
+    // honored only after a pre-commit failure, where the current disk was untouched.
+    let should_restart = was_running && restore_result.is_err() && request.restart_after;
     if should_restart {
         progress(SnapshotProgress::simple(
             "restarting",
@@ -484,8 +576,8 @@ where
         ));
         if let Err(error) = docker::start(instance_path, config) {
             return match restore_result {
-                Ok(()) => Err(AppError::Command(format!(
-                    "the snapshot was restored, but Windows could not be started: {error}"
+                Ok(_) => Err(AppError::Command(format!(
+                    "the snapshot was restored and left stopped, but an unexpected start was attempted: {error}"
                 ))),
                 Err(restore_error) => Err(AppError::Command(format!(
                     "restore failed ({restore_error}); Windows also could not restart ({error})"
@@ -494,6 +586,114 @@ where
         }
     }
     restore_result
+}
+
+#[cfg(feature = "server")]
+pub fn list_rollbacks(instance_path: &Path) -> AppResult<Vec<RollbackMetadata>> {
+    let directory = instance_path.join("rollbacks");
+    fs::create_dir_all(&directory).map_err(|error| AppError::io(&directory, error))?;
+    let mut rollbacks: Vec<RollbackMetadata> = Vec::new();
+    for entry in fs::read_dir(&directory).map_err(|error| AppError::io(&directory, error))? {
+        let entry = entry.map_err(|error| AppError::io(&directory, error))?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let metadata = entry.path().join("rollback.json");
+        if metadata.is_file() {
+            let rollback: RollbackMetadata = storage::read_json(&metadata)?;
+            rollbacks.push(rollback);
+        }
+    }
+    rollbacks.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+    Ok(rollbacks)
+}
+
+#[cfg(feature = "server")]
+pub fn undo_restore<F>(
+    instance_path: &Path,
+    config: &InstanceConfig,
+    rollback_id: &str,
+    current_credential_revision: Option<String>,
+    created_by: &str,
+    mut progress: F,
+) -> AppResult<RollbackMetadata>
+where
+    F: FnMut(SnapshotProgress),
+{
+    validate_snapshot_id(rollback_id)?;
+    let (state, detail) = docker::runtime_state(instance_path, config);
+    if matches!(state, RuntimeState::Missing | RuntimeState::Error) {
+        return Err(AppError::InvalidState(detail));
+    }
+    if matches!(state, RuntimeState::Running | RuntimeState::Paused) {
+        progress(SnapshotProgress::simple(
+            "stopping",
+            "Stopping Windows cleanly before undo",
+            false,
+        ));
+        docker::stop(instance_path, config)?;
+    }
+
+    let directory = instance_path.join("rollbacks").join(rollback_id);
+    let metadata_path = directory.join("rollback.json");
+    let rollback: RollbackMetadata = storage::read_json(&metadata_path)?;
+    if rollback.instance_id != config.id {
+        return Err(AppError::Validation(
+            "rollback metadata does not belong to this instance".into(),
+        ));
+    }
+    let rollback_disk = directory.join("windows");
+    if !rollback_disk.is_dir() {
+        return Err(AppError::Validation(
+            "the rollback disk is missing or incomplete".into(),
+        ));
+    }
+
+    progress(SnapshotProgress::simple(
+        "committing",
+        "Restoring the previous disk and preserving the current disk",
+        false,
+    ));
+    let reverse = RollbackMetadata {
+        id: Uuid::new_v4().to_string(),
+        instance_id: config.id.clone(),
+        created_at: Utc::now().to_rfc3339(),
+        source_snapshot_id: rollback.source_snapshot_id.clone(),
+        credential_revision: current_credential_revision,
+        created_by: created_by.to_string(),
+    };
+    let reverse_directory = instance_path.join("rollbacks").join(&reverse.id);
+    fs::create_dir_all(&reverse_directory)
+        .map_err(|error| AppError::io(&reverse_directory, error))?;
+    let current = instance_path.join("windows");
+    let reverse_disk = reverse_directory.join("windows");
+    if !current.is_dir() {
+        let _ = fs::remove_dir_all(&reverse_directory);
+        return Err(AppError::InvalidState(
+            "the current Windows disk directory is missing".into(),
+        ));
+    }
+    storage::atomic_json(&reverse_directory.join("rollback.json"), &reverse)?;
+    if let Err(error) = fs::rename(&current, &reverse_disk) {
+        let _ = fs::remove_dir_all(&reverse_directory);
+        return Err(AppError::io(&current, error));
+    }
+    if let Err(error) = fs::rename(&rollback_disk, &current) {
+        let _ = fs::rename(&reverse_disk, &current);
+        let _ = fs::remove_dir_all(&reverse_directory);
+        return Err(AppError::io(&current, error));
+    }
+    // The old rollback directory now contains metadata only. Its cleanup is not
+    // part of the disk commit and must not turn a successful, recoverable swap
+    // into a failed job with a stale undo record.
+    let _ = fs::remove_dir_all(&directory);
+    prune_rollbacks(&instance_path.join("rollbacks"), 3);
+    let _ = storage::append_audit(
+        instance_path,
+        "restore-undone",
+        &format!("rollback {rollback_id}; reverse rollback {}", reverse.id),
+    );
+    Ok(reverse)
 }
 
 fn stream_zstd_archive<F>(
@@ -710,10 +910,10 @@ where
     )?;
     let mut archive = tar::Archive::new(reader);
     let mut saw_windows = false;
-    let mut entries = archive.entries().map_err(|error| {
+    let entries = archive.entries().map_err(|error| {
         AppError::Validation(format!("snapshot archive cannot be read: {error}"))
     })?;
-    while let Some(entry) = entries.next() {
+    for entry in entries {
         cancellation.check()?;
         let entry = entry.map_err(|error| archive_read_error(error, cancellation))?;
         let path = entry
@@ -728,8 +928,7 @@ where
                     Component::ParentDir | Component::RootDir | Component::Prefix(_)
                 )
             })
-            || !(normalized == Path::new("windows")
-                || normalized.starts_with(Path::new("windows")))
+            || !(normalized == Path::new("windows") || normalized.starts_with(Path::new("windows")))
         {
             return Err(AppError::Validation(format!(
                 "snapshot archive contains an unsafe path: {}",
@@ -858,14 +1057,7 @@ where
     F: FnMut(SnapshotProgress),
 {
     let file = File::open(path).map_err(|error| AppError::io(path, error))?;
-    let reporting = ReportingReader::new(
-        file,
-        total,
-        cancellation,
-        phase,
-        message,
-        progress,
-    );
+    let reporting = ReportingReader::new(file, total, cancellation, phase, message, progress);
     match format {
         SnapshotArchiveFormat::TarGzip => Ok(Box::new(GzDecoder::new(reporting))),
         SnapshotArchiveFormat::TarZstd => zstd::stream::read::Decoder::new(reporting)
@@ -907,14 +1099,26 @@ fn prune_rollbacks(directory: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
-    let mut paths = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect::<Vec<PathBuf>>();
-    paths.sort();
-    let remove_count = paths.len().saturating_sub(keep);
-    for path in paths.into_iter().take(remove_count) {
+    let mut rollbacks = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(metadata) = storage::read_json::<RollbackMetadata>(&path.join("rollback.json"))
+        else {
+            // Preserve unknown directories for deliberate administrator recovery.
+            continue;
+        };
+        if !path.join("windows").is_dir() {
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        rollbacks.push((metadata.created_at, path));
+    }
+    rollbacks.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let remove_count = rollbacks.len().saturating_sub(keep);
+    for (_, path) in rollbacks.into_iter().take(remove_count) {
         let _ = fs::remove_dir_all(path);
     }
 }
@@ -1003,7 +1207,10 @@ where
 {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.cancellation.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "operation cancelled"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "operation cancelled",
+            ));
         }
         let read = self.inner.read(buffer)?;
         self.current = self.current.saturating_add(read as u64);
@@ -1034,12 +1241,15 @@ mod tests {
     fn write_archive(path: &Path, format: SnapshotArchiveFormat, source: &Path) {
         let file = File::create(path).unwrap();
         let writer: Box<dyn Write> = match format {
-            SnapshotArchiveFormat::TarGzip => {
-                Box::new(flate2::write::GzEncoder::new(file, flate2::Compression::default()))
-            }
-            SnapshotArchiveFormat::TarZstd => {
-                Box::new(zstd::stream::write::Encoder::new(file, 1).unwrap().auto_finish())
-            }
+            SnapshotArchiveFormat::TarGzip => Box::new(flate2::write::GzEncoder::new(
+                file,
+                flate2::Compression::default(),
+            )),
+            SnapshotArchiveFormat::TarZstd => Box::new(
+                zstd::stream::write::Encoder::new(file, 1)
+                    .unwrap()
+                    .auto_finish(),
+            ),
         };
         let mut archive = tar::Builder::new(writer);
         archive.append_dir_all("windows", source).unwrap();
@@ -1080,7 +1290,10 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap();
-            assert_eq!(fs::read(extracted.join("windows/data.img")).unwrap(), b"disk");
+            assert_eq!(
+                fs::read(extracted.join("windows/data.img")).unwrap(),
+                b"disk"
+            );
         }
     }
 
@@ -1110,7 +1323,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(archive_bytes, fs::metadata(&partial).unwrap().len());
-        assert!(updates.windows(2).all(|pair| pair[0].current <= pair[1].current));
+        assert!(updates
+            .windows(2)
+            .all(|pair| pair[0].current <= pair[1].current));
         assert_eq!(updates.last().unwrap().current, allocated);
         validate(&partial, SnapshotArchiveFormat::TarZstd).unwrap();
 
@@ -1214,5 +1429,43 @@ mod tests {
         assert!(token.check().is_ok());
         token.cancel();
         assert!(matches!(token.check(), Err(AppError::Cancelled)));
+    }
+
+    #[test]
+    fn rollback_pruning_keeps_the_three_newest_timestamps() {
+        let directory = tempfile::tempdir().unwrap();
+        let rollbacks = directory.path().join("rollbacks");
+        fs::create_dir(&rollbacks).unwrap();
+        let instance_id = Uuid::new_v4().to_string();
+        let mut ids = Vec::new();
+        for day in [4, 1, 3, 2] {
+            let id = Uuid::new_v4().to_string();
+            let path = rollbacks.join(&id);
+            fs::create_dir(&path).unwrap();
+            fs::create_dir(path.join("windows")).unwrap();
+            storage::atomic_json(
+                &path.join("rollback.json"),
+                &RollbackMetadata {
+                    id: id.clone(),
+                    instance_id: instance_id.clone(),
+                    created_at: format!("2026-07-{day:02}T12:00:00Z"),
+                    source_snapshot_id: Uuid::new_v4().to_string(),
+                    credential_revision: None,
+                    created_by: "test".into(),
+                },
+            )
+            .unwrap();
+            ids.push((day, id));
+        }
+
+        prune_rollbacks(&rollbacks, 3);
+
+        for (day, id) in ids {
+            assert_eq!(
+                rollbacks.join(id).exists(),
+                day != 1,
+                "retention should be based on created_at"
+            );
+        }
     }
 }

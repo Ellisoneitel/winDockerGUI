@@ -57,6 +57,7 @@ export function InstanceView({ instance, host, busy, run, onRefresh, onDeleted }
   const [snapshotName, setSnapshotName] = useState("");
   const [snapshotNote, setSnapshotNote] = useState("");
   const [restartAfterSnapshot, setRestartAfterSnapshot] = useState(true);
+  const [confirmSnapshotSave, setConfirmSnapshotSave] = useState(false);
   const [snapshotModal, setSnapshotModal] = useState<{ kind: "restore" | "delete"; snapshot: SnapshotMetadata }>();
   const [partialToDelete, setPartialToDelete] = useState<AbandonedSnapshotPartial>();
   const [deleteInstanceOpen, setDeleteInstanceOpen] = useState(false);
@@ -106,6 +107,7 @@ export function InstanceView({ instance, host, busy, run, onRefresh, onDeleted }
       "Snapshot saved",
     );
     if (value) {
+      setConfirmSnapshotSave(false);
       setSnapshotName("");
       setSnapshotNote("");
       await loadSnapshots();
@@ -113,9 +115,19 @@ export function InstanceView({ instance, host, busy, run, onRefresh, onDeleted }
     }
   }
 
+  function requestSnapshot() {
+    if (!snapshotName.trim()) return;
+    if (running || paused) {
+      setRestartAfterSnapshot(true);
+      setConfirmSnapshotSave(true);
+    } else {
+      void createSnapshot();
+    }
+  }
+
   async function restoreSnapshot(snapshot: SnapshotMetadata) {
     const result = await run(
-      async () => { await api.restoreSnapshot(instance.id, snapshot.id, true); return true; },
+      async () => { await api.restoreSnapshot(instance.id, snapshot.id, false); return true; },
       `Restored “${snapshot.name}”`,
     );
     if (result) {
@@ -242,7 +254,7 @@ export function InstanceView({ instance, host, busy, run, onRefresh, onDeleted }
           setName={setSnapshotName}
           setNote={setSnapshotNote}
           setRestartAfter={setRestartAfterSnapshot}
-          onCreate={createSnapshot}
+          onCreate={requestSnapshot}
           editingId={editingSnapshot}
           editName={editSnapshotName}
           editNote={editSnapshotNote}
@@ -258,10 +270,16 @@ export function InstanceView({ instance, host, busy, run, onRefresh, onDeleted }
       )}
       {tab === "settings" && <InstanceSettings instance={instance} host={host} busy={busy} run={run} onSaved={onRefresh} onDelete={() => setDeleteInstanceOpen(true)} />}
 
+      {confirmSnapshotSave && (
+        <Modal title="Saving a snapshot restarts the VM" onClose={() => setConfirmSnapshotSave(false)} actions={<><button className="button ghost" onClick={() => setConfirmSnapshotSave(false)}>Not yet</button><button className="button primary" onClick={createSnapshot} disabled={busy}><Save size={16} /> Save snapshot</button></>}>
+          <p>Windows must shut down cleanly before <strong>{snapshotName}</strong> can be compressed. Confirm only after work inside the VM is ready for a restart.</p>
+          <label className="check-field polished-check"><input type="checkbox" checked={restartAfterSnapshot} onChange={(event) => setRestartAfterSnapshot(event.target.checked)} /><span><strong>Start the VM again when the snapshot is ready</strong><small>Recommended and enabled by default.</small></span></label>
+        </Modal>
+      )}
       {snapshotModal?.kind === "restore" && (
-        <Modal title="Restore snapshot?" onClose={() => setSnapshotModal(undefined)} actions={<><button className="button ghost" onClick={() => setSnapshotModal(undefined)}>Cancel</button><button className="button primary" onClick={() => restoreSnapshot(snapshotModal.snapshot)} disabled={busy}><RotateCcw size={16} /> Restore and start</button></>}>
+        <Modal title="Restore snapshot?" onClose={() => setSnapshotModal(undefined)} actions={<><button className="button ghost" onClick={() => setSnapshotModal(undefined)}>Cancel</button><button className="button primary" onClick={() => restoreSnapshot(snapshotModal.snapshot)} disabled={busy}><RotateCcw size={16} /> Restore and leave stopped</button></>}>
           <p>Windows will stop, then its current disk will be replaced with <strong>{snapshotModal.snapshot.name}</strong>.</p>
-          <div className="notice info">The current disk is retained as a local rollback before the snapshot is loaded.</div>
+          <div className="notice info">The current disk is retained as a local rollback. The restored VM stays stopped until you start it.</div>
         </Modal>
       )}
       {snapshotModal?.kind === "delete" && (
