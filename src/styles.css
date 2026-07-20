@@ -441,6 +441,24 @@ input[type="range"] { height: 20px; min-height: 20px; padding: 0; border: 0; acc
 .fellow-grid { display: grid; grid-template-columns: minmax(320px, .78fr) minmax(560px, 1.5fr); gap: 16px; align-items: start; }
 .fellow-snapshots { min-width: 0; }
 .fellow-snapshot-form { margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+.readiness-pill { padding: 4px 8px; border: 1px solid var(--border-light); border-radius: 999px; color: var(--muted); font-size: 8px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; }
+.readiness-pill.ready, .readiness-pill.assigned { color: var(--green); border-color: rgba(57,202,135,.28); background: rgba(57,202,135,.08); }
+.readiness-pill.needs-attention { color: var(--red); border-color: rgba(239,102,113,.3); background: rgba(239,102,113,.08); }
+.presence-banner { margin: -8px 0 18px; }
+.presence-row { display: grid; grid-template-columns: 9px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); font-size: 10px; }
+.presence-row small { color: var(--dim); }
+.presence-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent-bright); }
+.presence-dot.desktop { background: var(--green); box-shadow: 0 0 0 4px rgba(57,202,135,.08); }
+.check-field.disabled { opacity: .58; cursor: not-allowed; }
+.media-table, .account-list { display: flex; flex-direction: column; }
+.media-table article, .account-list article { min-width: 0; padding: 14px 4px; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); }
+.media-table article:last-child, .account-list article:last-child { border-bottom: 0; }
+.media-table article > div, .account-list article > div:first-child { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.media-table strong, .account-list strong { font-size: 11px; }
+.media-table small, .account-list small { color: var(--muted); font-size: 9px; }
+.media-table code { overflow: hidden; color: var(--dim); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+.account-list .button-row { margin-top: 0; }
+.readiness-panel .detail-list dd { max-width: 55%; overflow-wrap: anywhere; }
 
 @media (max-width: 1050px) {
   .fellow-grid { grid-template-columns: 1fr; }

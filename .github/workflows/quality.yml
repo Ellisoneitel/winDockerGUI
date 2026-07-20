@@ -2,7 +2,7 @@ name: Quality
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2.1-server-demo]
   pull_request:
 
 permissions:
@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate deployment configuration
         run: |
-          bash -n deploy/bootstrap-private.sh deploy/network-guard/entrypoint.sh deploy/network-guard/healthcheck.sh
+          bash -n deploy/bootstrap-private.sh deploy/preflight-server-demo.sh deploy/stage-media.sh deploy/network-guard/entrypoint.sh deploy/network-guard/healthcheck.sh
           docker compose --env-file deploy/.env.example -f deploy/compose.yaml config --quiet
       - name: Build production controller
         run: docker build --file deploy/controller.Dockerfile --tag windocker/controller:ci .

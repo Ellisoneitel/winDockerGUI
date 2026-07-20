@@ -46,6 +46,21 @@ pub struct Principal {
     pub instance_id: Option<String>,
     pub csrf_hash: String,
     pub expires_at: i64,
+    pub identity_email: Option<String>,
+    pub identity_subject: Option<String>,
+    pub admin_override: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminAccount {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub active: bool,
+    pub must_change_password: bool,
+    pub created_at: String,
+    pub last_login_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +73,8 @@ pub struct InstancePolicy {
     pub fellow_can_stop: bool,
     pub fellow_can_restart: bool,
     pub fellow_can_snapshot: bool,
+    pub clipboard_allowed: bool,
+    pub clipboard_default: bool,
     pub auto_stop_minutes: Option<u32>,
     pub updated_at: String,
 }
@@ -69,11 +86,41 @@ pub struct AccessGrant {
     pub instance_id: String,
     pub public_id: String,
     pub username: String,
+    pub assigned_email: String,
     pub enabled: bool,
     pub expires_at: Option<i64>,
     pub credential_revision: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceReadiness {
+    pub instance_id: String,
+    pub state: String,
+    pub package_staged: bool,
+    pub rdp_verified: bool,
+    pub media_detached: bool,
+    pub baseline_snapshot_id: Option<String>,
+    pub finalized_at: Option<String>,
+    pub assignment_override_reason: Option<String>,
+    pub assignment_override_at: Option<String>,
+    pub assignment_override_by: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceRecord {
+    pub session_id: String,
+    pub instance_id: String,
+    pub actor_kind: String,
+    pub email: String,
+    pub workspace_open: bool,
+    pub desktop_connected: bool,
+    pub connected_at: Option<String>,
+    pub last_seen_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -203,8 +250,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS admins (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  display_name TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   active INTEGER NOT NULL DEFAULT 1,
+  must_change_password INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   last_login_at TEXT
 );
@@ -218,6 +268,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL,
   created_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL
+  ,identity_email TEXT
+  ,identity_subject TEXT
+  ,admin_override INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS sessions_token_idx ON sessions(token_hash);
 CREATE TABLE IF NOT EXISTS instance_policies (
@@ -228,6 +281,8 @@ CREATE TABLE IF NOT EXISTS instance_policies (
   fellow_can_stop INTEGER NOT NULL DEFAULT 1,
   fellow_can_restart INTEGER NOT NULL DEFAULT 1,
   fellow_can_snapshot INTEGER NOT NULL DEFAULT 1,
+  clipboard_allowed INTEGER NOT NULL DEFAULT 1,
+  clipboard_default INTEGER NOT NULL DEFAULT 0,
   auto_stop_minutes INTEGER,
   updated_at TEXT NOT NULL
 );
@@ -236,6 +291,7 @@ CREATE TABLE IF NOT EXISTS access_grants (
   instance_id TEXT NOT NULL UNIQUE,
   public_id TEXT NOT NULL UNIQUE,
   username TEXT NOT NULL,
+  assigned_email TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
   expires_at INTEGER,
@@ -313,21 +369,94 @@ CREATE TABLE IF NOT EXISTS restore_records (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS restore_instance_idx ON restore_records(instance_id, created_at DESC);
-CREATE TABLE IF NOT EXISTS media_uploads (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK(kind IN ('iso','payload-file','payload-folder')),
-  path TEXT NOT NULL,
-  bytes INTEGER NOT NULL,
-  file_count INTEGER NOT NULL,
-  actor_id TEXT NOT NULL,
-  claimed_at TEXT,
-  created_at TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS instance_readiness (
+  instance_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL DEFAULT 'draft' CHECK(state IN ('draft','installing','preparing','ready','assigned','needs-attention')),
+  package_staged INTEGER NOT NULL DEFAULT 0,
+  rdp_verified INTEGER NOT NULL DEFAULT 0,
+  media_detached INTEGER NOT NULL DEFAULT 0,
+  baseline_snapshot_id TEXT,
+  finalized_at TEXT,
+  assignment_override_reason TEXT,
+  assignment_override_at TEXT,
+  assignment_override_by TEXT,
+  updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS presence (
+  session_id TEXT PRIMARY KEY,
+  instance_id TEXT NOT NULL,
+  actor_kind TEXT NOT NULL CHECK(actor_kind IN ('fellow','admin')),
+  email TEXT NOT NULL,
+  workspace_open INTEGER NOT NULL DEFAULT 1,
+  desktop_connected INTEGER NOT NULL DEFAULT 0,
+  connected_at TEXT,
+  last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS presence_instance_idx ON presence(instance_id,last_seen_at DESC);
 "#,
         ).map_err(|error| format!("could not migrate control database: {error}"))?;
+        for (table, column, definition) in [
+            ("admins", "email", "TEXT"),
+            ("admins", "display_name", "TEXT"),
+            (
+                "admins",
+                "must_change_password",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            ("sessions", "identity_email", "TEXT"),
+            ("sessions", "identity_subject", "TEXT"),
+            ("sessions", "admin_override", "INTEGER NOT NULL DEFAULT 0"),
+            (
+                "instance_policies",
+                "clipboard_allowed",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "instance_policies",
+                "clipboard_default",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("access_grants", "assigned_email", "TEXT"),
+        ] {
+            let exists: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if !exists {
+                transaction
+                    .execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+                    ))
+                    .map_err(|error| format!("could not add {table}.{column}: {error}"))?;
+            }
+        }
+        transaction
+            .execute(
+                "UPDATE admins SET email=COALESCE(NULLIF(email,''),username),display_name=COALESCE(NULLIF(display_name,''),username)",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "UPDATE access_grants SET assigned_email=COALESCE(assigned_email,'')",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS admins_email_idx ON admins(email COLLATE NOCASE);")
+            .map_err(|error| error.to_string())?;
         transaction
             .execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, ?1)",
+                [Utc::now().to_rfc3339()],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(2, ?1)",
                 [Utc::now().to_rfc3339()],
             )
             .map_err(|error| error.to_string())?;
@@ -344,25 +473,150 @@ CREATE TABLE IF NOT EXISTS media_uploads (
             .map_err(|error| error.to_string())
     }
 
-    pub fn insert_admin(&self, id: &str, username: &str, password_hash: &str) -> DbResult<()> {
+    pub fn insert_admin(
+        &self,
+        id: &str,
+        email: &str,
+        display_name: &str,
+        password_hash: &str,
+        must_change_password: bool,
+    ) -> DbResult<()> {
         self.connect()?
             .execute(
-                "INSERT INTO admins(id,username,password_hash,created_at) VALUES(?1,?2,?3,?4)",
-                params![id, username, password_hash, Utc::now().to_rfc3339()],
+                "INSERT INTO admins(id,username,email,display_name,password_hash,must_change_password,created_at) VALUES(?1,?2,?2,?3,?4,?5,?6)",
+                params![id, email, display_name, password_hash, must_change_password, Utc::now().to_rfc3339()],
             )
             .map(|_| ())
-            .map_err(|error| format!("could not create bootstrap administrator: {error}"))
+            .map_err(|error| format!("could not create administrator: {error}"))
     }
 
-    pub fn admin_hash(&self, username: &str) -> DbResult<Option<(String, String)>> {
+    pub fn admin_hash(&self, email: &str) -> DbResult<Option<(String, String, bool)>> {
         self.connect()?
             .query_row(
-                "SELECT id,password_hash FROM admins WHERE username=?1 COLLATE NOCASE AND active=1",
-                [username],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                "SELECT id,password_hash,must_change_password FROM admins WHERE email=?1 COLLATE NOCASE AND active=1",
+                [email],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|error| error.to_string())
+    }
+
+    pub fn admin_by_email(&self, email: &str) -> DbResult<Option<AdminAccount>> {
+        self.connect()?
+            .query_row(
+                "SELECT id,email,display_name,active,must_change_password,created_at,last_login_at FROM admins WHERE email=?1 COLLATE NOCASE",
+                [email],
+                admin_from_row,
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn admin_by_id(&self, id: &str) -> DbResult<Option<AdminAccount>> {
+        self.connect()?
+            .query_row(
+                "SELECT id,email,display_name,active,must_change_password,created_at,last_login_at FROM admins WHERE id=?1",
+                [id],
+                admin_from_row,
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn list_admins(&self) -> DbResult<Vec<AdminAccount>> {
+        let connection = self.connect()?;
+        let mut statement = connection
+            .prepare("SELECT id,email,display_name,active,must_change_password,created_at,last_login_at FROM admins ORDER BY created_at")
+            .map_err(|error| error.to_string())?;
+        let accounts = statement
+            .query_map([], admin_from_row)
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        Ok(accounts)
+    }
+
+    pub fn active_admin_count(&self) -> DbResult<u32> {
+        self.connect()?
+            .query_row("SELECT COUNT(*) FROM admins WHERE active=1", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn update_admin_password(
+        &self,
+        id: &str,
+        password_hash: &str,
+        must_change_password: bool,
+        revoke_sessions: bool,
+    ) -> DbResult<()> {
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        let changed = transaction
+            .execute(
+                "UPDATE admins SET password_hash=?2,must_change_password=?3 WHERE id=?1 AND active=1",
+                params![id, password_hash, must_change_password],
+            )
+            .map_err(|error| error.to_string())?;
+        if changed != 1 {
+            return Err("administrator was not found or is inactive".into());
+        }
+        if revoke_sessions {
+            transaction
+                .execute(
+                    "DELETE FROM presence WHERE session_id IN (SELECT id FROM sessions WHERE role='admin' AND principal_id=?1)",
+                    [id],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute(
+                    "DELETE FROM sessions WHERE role='admin' AND principal_id=?1",
+                    [id],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn set_admin_active(&self, id: &str, active: bool) -> DbResult<()> {
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        if !active {
+            let count: u32 = transaction
+                .query_row("SELECT COUNT(*) FROM admins WHERE active=1", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| error.to_string())?;
+            if count <= 1 {
+                return Err("the last active administrator cannot be deactivated".into());
+            }
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE admins SET active=?2 WHERE id=?1",
+                params![id, active],
+            )
+            .map_err(|error| error.to_string())?;
+        if changed != 1 {
+            return Err("administrator was not found".into());
+        }
+        if !active {
+            transaction
+                .execute(
+                    "DELETE FROM presence WHERE session_id IN (SELECT id FROM sessions WHERE principal_id=?1)",
+                    [id],
+                )
+                .map_err(|error| error.to_string())?;
+            transaction
+                .execute("DELETE FROM sessions WHERE principal_id=?1", [id])
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     pub fn touch_admin_login(&self, id: &str) -> DbResult<()> {
@@ -378,24 +632,34 @@ CREATE TABLE IF NOT EXISTS media_uploads (
     pub fn insert_session(&self, principal: &Principal, token_hash: &str) -> DbResult<()> {
         let now = Utc::now().to_rfc3339();
         self.connect()?.execute(
-            "INSERT INTO sessions(id,token_hash,csrf_hash,role,principal_id,instance_id,expires_at,created_at,last_seen_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-            params![principal.session_id, token_hash, principal.csrf_hash, principal.role.as_str(), principal.principal_id, principal.instance_id, principal.expires_at, now],
+            "INSERT INTO sessions(id,token_hash,csrf_hash,role,principal_id,instance_id,expires_at,created_at,last_seen_at,identity_email,identity_subject,admin_override) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11)",
+            params![principal.session_id, token_hash, principal.csrf_hash, principal.role.as_str(), principal.principal_id, principal.instance_id, principal.expires_at, now, principal.identity_email, principal.identity_subject, principal.admin_override],
         ).map(|_| ()).map_err(|error| error.to_string())
     }
 
     pub fn session_by_token_hash(&self, token_hash: &str) -> DbResult<Option<Principal>> {
         let now = Utc::now().timestamp();
         let principal = self.connect()?.query_row(
-            "SELECT id,principal_id,role,instance_id,csrf_hash,expires_at FROM sessions WHERE token_hash=?1 AND expires_at>?2",
+            "SELECT id,principal_id,role,instance_id,csrf_hash,expires_at,identity_email,identity_subject,admin_override FROM sessions WHERE token_hash=?1 AND expires_at>?2",
             params![token_hash, now],
             |row| {
                 let role: String = row.get(2)?;
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, role, row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, role, row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?, row.get::<_, Option<String>>(6)?, row.get::<_, Option<String>>(7)?, row.get::<_, bool>(8)?))
             },
         ).optional().map_err(|error| error.to_string())?;
         principal
             .map(
-                |(session_id, principal_id, role, instance_id, csrf_hash, expires_at)| {
+                |(
+                    session_id,
+                    principal_id,
+                    role,
+                    instance_id,
+                    csrf_hash,
+                    expires_at,
+                    identity_email,
+                    identity_subject,
+                    admin_override,
+                )| {
                     Ok(Principal {
                         session_id,
                         principal_id,
@@ -403,6 +667,9 @@ CREATE TABLE IF NOT EXISTS media_uploads (
                         instance_id,
                         csrf_hash,
                         expires_at,
+                        identity_email,
+                        identity_subject,
+                        admin_override,
                     })
                 },
             )
@@ -410,10 +677,17 @@ CREATE TABLE IF NOT EXISTS media_uploads (
     }
 
     pub fn delete_session(&self, session_id: &str) -> DbResult<()> {
-        self.connect()?
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM presence WHERE session_id=?1", [session_id])
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute("DELETE FROM sessions WHERE id=?1", [session_id])
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     pub fn purge_sessions(&self) -> DbResult<()> {
@@ -436,7 +710,7 @@ CREATE TABLE IF NOT EXISTS media_uploads (
             )
             .map_err(|error| error.to_string())?;
         connection.query_row(
-            "SELECT instance_id,fellow_snapshot_quota,max_snapshot_bytes,fellow_can_start,fellow_can_stop,fellow_can_restart,fellow_can_snapshot,auto_stop_minutes,updated_at FROM instance_policies WHERE instance_id=?1",
+            "SELECT instance_id,fellow_snapshot_quota,max_snapshot_bytes,fellow_can_start,fellow_can_stop,fellow_can_restart,fellow_can_snapshot,clipboard_allowed,clipboard_default,auto_stop_minutes,updated_at FROM instance_policies WHERE instance_id=?1",
             [instance_id], policy_from_row,
         ).map_err(|error| error.to_string())
     }
@@ -453,16 +727,16 @@ CREATE TABLE IF NOT EXISTS media_uploads (
         }
         let now = Utc::now().to_rfc3339();
         self.connect()?.execute(
-            "INSERT INTO instance_policies(instance_id,fellow_snapshot_quota,max_snapshot_bytes,fellow_can_start,fellow_can_stop,fellow_can_restart,fellow_can_snapshot,auto_stop_minutes,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(instance_id) DO UPDATE SET fellow_snapshot_quota=excluded.fellow_snapshot_quota,max_snapshot_bytes=excluded.max_snapshot_bytes,fellow_can_start=excluded.fellow_can_start,fellow_can_stop=excluded.fellow_can_stop,fellow_can_restart=excluded.fellow_can_restart,fellow_can_snapshot=excluded.fellow_can_snapshot,auto_stop_minutes=excluded.auto_stop_minutes,updated_at=excluded.updated_at",
-            params![policy.instance_id, policy.fellow_snapshot_quota, policy.max_snapshot_bytes, policy.fellow_can_start, policy.fellow_can_stop, policy.fellow_can_restart, policy.fellow_can_snapshot, policy.auto_stop_minutes, now],
+            "INSERT INTO instance_policies(instance_id,fellow_snapshot_quota,max_snapshot_bytes,fellow_can_start,fellow_can_stop,fellow_can_restart,fellow_can_snapshot,clipboard_allowed,clipboard_default,auto_stop_minutes,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(instance_id) DO UPDATE SET fellow_snapshot_quota=excluded.fellow_snapshot_quota,max_snapshot_bytes=excluded.max_snapshot_bytes,fellow_can_start=excluded.fellow_can_start,fellow_can_stop=excluded.fellow_can_stop,fellow_can_restart=excluded.fellow_can_restart,fellow_can_snapshot=excluded.fellow_can_snapshot,clipboard_allowed=excluded.clipboard_allowed,clipboard_default=excluded.clipboard_default,auto_stop_minutes=excluded.auto_stop_minutes,updated_at=excluded.updated_at",
+            params![policy.instance_id, policy.fellow_snapshot_quota, policy.max_snapshot_bytes, policy.fellow_can_start, policy.fellow_can_stop, policy.fellow_can_restart, policy.fellow_can_snapshot, policy.clipboard_allowed, policy.clipboard_default, policy.auto_stop_minutes, now],
         ).map_err(|error| error.to_string())?;
         self.ensure_policy(&policy.instance_id)
     }
 
     pub fn insert_access_grant(&self, grant: &AccessGrant, password_hash: &str) -> DbResult<()> {
         self.connect()?.execute(
-            "INSERT INTO access_grants(id,instance_id,public_id,username,password_hash,enabled,expires_at,credential_revision,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(instance_id) DO UPDATE SET id=excluded.id,public_id=excluded.public_id,username=excluded.username,password_hash=excluded.password_hash,enabled=excluded.enabled,expires_at=excluded.expires_at,credential_revision=excluded.credential_revision,updated_at=excluded.updated_at",
-            params![grant.id,grant.instance_id,grant.public_id,grant.username,password_hash,grant.enabled,grant.expires_at,grant.credential_revision,grant.created_at,grant.updated_at],
+            "INSERT INTO access_grants(id,instance_id,public_id,username,assigned_email,password_hash,enabled,expires_at,credential_revision,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(instance_id) DO UPDATE SET id=excluded.id,public_id=excluded.public_id,username=excluded.username,assigned_email=excluded.assigned_email,password_hash=excluded.password_hash,enabled=excluded.enabled,expires_at=excluded.expires_at,credential_revision=excluded.credential_revision,updated_at=excluded.updated_at",
+            params![grant.id,grant.instance_id,grant.public_id,grant.username,grant.assigned_email,password_hash,grant.enabled,grant.expires_at,grant.credential_revision,grant.created_at,grant.updated_at],
         ).map(|_| ()).map_err(|error| error.to_string())
     }
 
@@ -471,33 +745,151 @@ CREATE TABLE IF NOT EXISTS media_uploads (
         public_id: &str,
     ) -> DbResult<Option<AccessGrantWithHash>> {
         self.connect()?.query_row(
-            "SELECT id,instance_id,public_id,username,password_hash,enabled,expires_at,credential_revision,created_at,updated_at FROM access_grants WHERE public_id=?1",
+            "SELECT id,instance_id,public_id,username,assigned_email,password_hash,enabled,expires_at,credential_revision,created_at,updated_at FROM access_grants WHERE public_id=?1",
             [public_id], access_grant_with_hash_from_row,
         ).optional().map_err(|error| error.to_string())
     }
 
     pub fn access_grant_for_instance(&self, instance_id: &str) -> DbResult<Option<AccessGrant>> {
         self.connect()?.query_row(
-            "SELECT id,instance_id,public_id,username,enabled,expires_at,credential_revision,created_at,updated_at FROM access_grants WHERE instance_id=?1",
+            "SELECT id,instance_id,public_id,username,assigned_email,enabled,expires_at,credential_revision,created_at,updated_at FROM access_grants WHERE instance_id=?1",
             [instance_id], access_grant_from_row,
         ).optional().map_err(|error| error.to_string())
     }
 
     pub fn revoke_access_grant(&self, instance_id: &str) -> DbResult<()> {
-        let connection = self.connect()?;
-        connection
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute(
                 "UPDATE access_grants SET enabled=0,updated_at=?2 WHERE instance_id=?1",
                 params![instance_id, Utc::now().to_rfc3339()],
             )
             .map_err(|error| error.to_string())?;
-        connection
+        transaction
+            .execute(
+                "DELETE FROM presence WHERE session_id IN (SELECT id FROM sessions WHERE role='fellow' AND instance_id=?1)",
+                [instance_id],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute(
                 "DELETE FROM sessions WHERE role='fellow' AND instance_id=?1",
                 [instance_id],
             )
             .map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn ensure_readiness(
+        &self,
+        instance_id: &str,
+        package_staged: bool,
+    ) -> DbResult<InstanceReadiness> {
+        let now = Utc::now().to_rfc3339();
+        let connection = self.connect()?;
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO instance_readiness(instance_id,state,package_staged,updated_at) VALUES(?1,'draft',?2,?3)",
+                params![instance_id, package_staged, now],
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .query_row(
+                "SELECT instance_id,state,package_staged,rdp_verified,media_detached,baseline_snapshot_id,finalized_at,assignment_override_reason,assignment_override_at,assignment_override_by,updated_at FROM instance_readiness WHERE instance_id=?1",
+                [instance_id],
+                readiness_from_row,
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn update_readiness(
+        &self,
+        instance_id: &str,
+        state: &str,
+        package_staged: bool,
+        rdp_verified: bool,
+        media_detached: bool,
+        baseline_snapshot_id: Option<&str>,
+    ) -> DbResult<InstanceReadiness> {
+        if !matches!(
+            state,
+            "draft" | "installing" | "preparing" | "ready" | "assigned" | "needs-attention"
+        ) {
+            return Err("invalid instance readiness state".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        self.connect()?
+            .execute(
+                "INSERT INTO instance_readiness(instance_id,state,package_staged,rdp_verified,media_detached,baseline_snapshot_id,finalized_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?2 IN ('ready','assigned') THEN ?7 ELSE NULL END,?7) ON CONFLICT(instance_id) DO UPDATE SET state=excluded.state,package_staged=excluded.package_staged,rdp_verified=excluded.rdp_verified,media_detached=excluded.media_detached,baseline_snapshot_id=excluded.baseline_snapshot_id,finalized_at=CASE WHEN excluded.state IN ('ready','assigned') THEN COALESCE(instance_readiness.finalized_at,excluded.updated_at) ELSE instance_readiness.finalized_at END,updated_at=excluded.updated_at",
+                params![instance_id,state,package_staged,rdp_verified,media_detached,baseline_snapshot_id,now],
+            )
+            .map_err(|error| error.to_string())?;
+        self.ensure_readiness(instance_id, package_staged)
+    }
+
+    pub fn record_assignment_override(
+        &self,
+        instance_id: &str,
+        reason: &str,
+        admin_id: &str,
+    ) -> DbResult<()> {
+        let reason = reason.trim();
+        if reason.len() < 8 || reason.len() > 500 {
+            return Err("assignment override reason must contain 8-500 characters".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        self.connect()?
+            .execute(
+                "UPDATE instance_readiness SET assignment_override_reason=?2,assignment_override_at=?3,assignment_override_by=?4,updated_at=?3 WHERE instance_id=?1",
+                params![instance_id, reason, now, admin_id],
+            )
+            .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    pub fn heartbeat_presence(
+        &self,
+        session_id: &str,
+        instance_id: &str,
+        actor_kind: &str,
+        email: &str,
+        desktop_connected: bool,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.connect()?
+            .execute(
+                "INSERT INTO presence(session_id,instance_id,actor_kind,email,workspace_open,desktop_connected,connected_at,last_seen_at) VALUES(?1,?2,?3,?4,1,?5,CASE WHEN ?5=1 THEN ?6 ELSE NULL END,?6) ON CONFLICT(session_id) DO UPDATE SET workspace_open=1,desktop_connected=?5,connected_at=CASE WHEN ?5=1 THEN COALESCE(presence.connected_at,?6) ELSE presence.connected_at END,last_seen_at=?6,email=?4,actor_kind=?3",
+                params![session_id,instance_id,actor_kind,email,desktop_connected,now],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn list_presence(&self, instance_id: &str) -> DbResult<Vec<PresenceRecord>> {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(45)).to_rfc3339();
+        let connection = self.connect()?;
+        connection
+            .execute("DELETE FROM presence WHERE last_seen_at<?1", [&cutoff])
+            .map_err(|error| error.to_string())?;
+        let mut statement = connection
+            .prepare("SELECT session_id,instance_id,actor_kind,email,workspace_open,desktop_connected,connected_at,last_seen_at FROM presence WHERE instance_id=?1 ORDER BY desktop_connected DESC,last_seen_at DESC")
+            .map_err(|error| error.to_string())?;
+        let presence = statement
+            .query_map([instance_id], presence_from_row)
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        Ok(presence)
+    }
+
+    pub fn clear_presence(&self, session_id: &str) -> DbResult<()> {
+        self.connect()?
+            .execute("DELETE FROM presence WHERE session_id=?1", [session_id])
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     pub fn upsert_snapshot(&self, record: &SnapshotRecord) -> DbResult<()> {
@@ -781,68 +1173,14 @@ CREATE TABLE IF NOT EXISTS media_uploads (
             .map_err(|error| error.to_string())
     }
 
-    pub fn insert_upload(
-        &self,
-        id: &str,
-        kind: &str,
-        path: &Path,
-        bytes: u64,
-        file_count: u64,
-        actor_id: &str,
-    ) -> DbResult<()> {
-        self.connect()?.execute(
-            "INSERT INTO media_uploads(id,kind,path,bytes,file_count,actor_id,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![id,kind,path.to_string_lossy(),bytes,file_count,actor_id,Utc::now().to_rfc3339()],
-        ).map(|_| ()).map_err(|error| error.to_string())
-    }
-
-    pub fn upload(&self, id: &str, actor_id: &str) -> DbResult<Option<(String, PathBuf)>> {
-        self.connect()?.query_row(
-            "SELECT kind,path FROM media_uploads WHERE id=?1 AND actor_id=?2 AND claimed_at IS NULL",
-            params![id,actor_id],
-            |row| Ok((row.get(0)?,PathBuf::from(row.get::<_,String>(1)?))),
-        ).optional().map_err(|error| error.to_string())
-    }
-
-    pub fn claim_uploads(&self, ids: &[&str], actor_id: &str) -> DbResult<()> {
-        let mut connection = self.connect()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        for id in ids {
-            let updated = transaction.execute(
-                "UPDATE media_uploads SET claimed_at=?3 WHERE id=?1 AND actor_id=?2 AND claimed_at IS NULL",
-                params![id,actor_id,Utc::now().to_rfc3339()],
-            ).map_err(|error| error.to_string())?;
-            if updated != 1 {
-                return Err(
-                    "an upload is missing, already used, or belongs to another administrator"
-                        .into(),
-                );
-            }
-        }
-        transaction.commit().map_err(|error| error.to_string())
-    }
-
-    pub fn release_upload_paths(&self, paths: &[PathBuf]) -> DbResult<()> {
-        let connection = self.connect()?;
-        for path in paths {
-            connection
-                .execute(
-                    "UPDATE media_uploads SET claimed_at=NULL WHERE path=?1",
-                    [path.to_string_lossy().as_ref()],
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    }
-
     pub fn delete_instance_state(&self, instance_id: &str) -> DbResult<()> {
         let mut connection = self.connect()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
         for statement in [
+            "DELETE FROM presence WHERE instance_id=?1",
+            "DELETE FROM instance_readiness WHERE instance_id=?1",
             "DELETE FROM sessions WHERE instance_id=?1",
             "DELETE FROM access_grants WHERE instance_id=?1",
             "DELETE FROM instance_policies WHERE instance_id=?1",
@@ -867,8 +1205,10 @@ fn policy_from_row(row: &Row<'_>) -> rusqlite::Result<InstancePolicy> {
         fellow_can_stop: row.get(4)?,
         fellow_can_restart: row.get(5)?,
         fellow_can_snapshot: row.get(6)?,
-        auto_stop_minutes: row.get(7)?,
-        updated_at: row.get(8)?,
+        clipboard_allowed: row.get(7)?,
+        clipboard_default: row.get(8)?,
+        auto_stop_minutes: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 
@@ -878,11 +1218,12 @@ fn access_grant_from_row(row: &Row<'_>) -> rusqlite::Result<AccessGrant> {
         instance_id: row.get(1)?,
         public_id: row.get(2)?,
         username: row.get(3)?,
-        enabled: row.get(4)?,
-        expires_at: row.get(5)?,
-        credential_revision: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
+        assigned_email: row.get(4)?,
+        enabled: row.get(5)?,
+        expires_at: row.get(6)?,
+        credential_revision: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -893,13 +1234,55 @@ fn access_grant_with_hash_from_row(row: &Row<'_>) -> rusqlite::Result<AccessGran
             instance_id: row.get(1)?,
             public_id: row.get(2)?,
             username: row.get(3)?,
-            enabled: row.get(5)?,
-            expires_at: row.get(6)?,
-            credential_revision: row.get(7)?,
-            created_at: row.get(8)?,
-            updated_at: row.get(9)?,
+            assigned_email: row.get(4)?,
+            enabled: row.get(6)?,
+            expires_at: row.get(7)?,
+            credential_revision: row.get(8)?,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
         },
-        password_hash: row.get(4)?,
+        password_hash: row.get(5)?,
+    })
+}
+
+fn admin_from_row(row: &Row<'_>) -> rusqlite::Result<AdminAccount> {
+    Ok(AdminAccount {
+        id: row.get(0)?,
+        email: row.get(1)?,
+        display_name: row.get(2)?,
+        active: row.get(3)?,
+        must_change_password: row.get(4)?,
+        created_at: row.get(5)?,
+        last_login_at: row.get(6)?,
+    })
+}
+
+fn readiness_from_row(row: &Row<'_>) -> rusqlite::Result<InstanceReadiness> {
+    Ok(InstanceReadiness {
+        instance_id: row.get(0)?,
+        state: row.get(1)?,
+        package_staged: row.get(2)?,
+        rdp_verified: row.get(3)?,
+        media_detached: row.get(4)?,
+        baseline_snapshot_id: row.get(5)?,
+        finalized_at: row.get(6)?,
+        assignment_override_reason: row.get(7)?,
+        assignment_override_at: row.get(8)?,
+        assignment_override_by: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn presence_from_row(row: &Row<'_>) -> rusqlite::Result<PresenceRecord> {
+    Ok(PresenceRecord {
+        session_id: row.get(0)?,
+        instance_id: row.get(1)?,
+        actor_kind: row.get(2)?,
+        email: row.get(3)?,
+        workspace_open: row.get(4)?,
+        desktop_connected: row.get(5)?,
+        connected_at: row.get(6)?,
+        last_seen_at: row.get(7)?,
     })
 }
 
@@ -1067,5 +1450,15 @@ mod tests {
         );
         policy.auto_stop_minutes = Some(10_081);
         assert!(db.update_policy(&policy).is_err());
+    }
+
+    #[test]
+    fn directly_finalized_assigned_state_records_completion_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = ControlDb::open(directory.path()).unwrap();
+        let readiness = db
+            .update_readiness("vm-1", "assigned", true, true, true, Some("baseline-1"))
+            .unwrap();
+        assert!(readiness.finalized_at.is_some());
     }
 }

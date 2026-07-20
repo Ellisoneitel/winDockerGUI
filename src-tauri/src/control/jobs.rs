@@ -156,10 +156,6 @@ impl JobManager {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 manager.mark_running(&run_job_id, "importing", "Importing installation media")?;
                 let windows_password = request.windows_password.clone();
-                let mut upload_paths = vec![PathBuf::from(&request.iso_path)];
-                if let Some(payload) = request.payload_path.as_deref() {
-                    upload_paths.push(PathBuf::from(payload));
-                }
                 let result = engine::create_instance(&manager.root, request, true, |update| {
                     let _ = manager.progress(
                         &run_job_id,
@@ -182,6 +178,14 @@ impl JobManager {
                             true,
                         )?;
                         manager.db.ensure_policy(&instance.config.id)?;
+                        manager.db.update_readiness(
+                            &instance.config.id,
+                            "installing",
+                            instance.config.payload.kind == crate::models::PayloadKind::File,
+                            false,
+                            false,
+                            None,
+                        )?;
                         manager.audit(
                             &actor,
                             Some(&instance.config.id),
@@ -194,10 +198,7 @@ impl JobManager {
                             json!({ "instance": instance, "credentialRevision": revision }),
                         )
                     }
-                    Err(error) => {
-                        let _ = manager.db.release_upload_paths(&upload_paths);
-                        manager.fail(&run_job_id, &error.to_string(), false, false)
-                    }
+                    Err(error) => manager.fail(&run_job_id, &error.to_string(), false, false),
                 }
             })
             .await;
@@ -353,6 +354,207 @@ impl JobManager {
                 });
                 manager.cancellations.lock().unwrap().remove(&run_id);
             }).await;
+            if let Err(error) = task {
+                let _ = failure_manager.fail(
+                    &job_id,
+                    &format!("background worker failed: {error}"),
+                    true,
+                    false,
+                );
+            }
+        });
+        Ok(job)
+    }
+
+    pub fn enqueue_finalize(
+        &self,
+        actor: JobActor,
+        instance_id: String,
+    ) -> Result<JobRecord, String> {
+        let job = self.new_job(
+            "finalize-instance",
+            Some(&instance_id),
+            &actor,
+            false,
+            true,
+            "VM finalization queued",
+        )?;
+        let token = snapshots::CancellationToken::default();
+        self.cancellations
+            .lock()
+            .unwrap()
+            .insert(job.id.clone(), token.clone());
+        let manager = self.clone();
+        let failure_manager = manager.clone();
+        let job_id = job.id.clone();
+        tokio::spawn(async move {
+            let run_id = job_id.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                manager.run_instance_job(&run_id, &instance_id, |manager| {
+                    let path = storage::instance_path(&manager.root, &instance_id)
+                        .map_err(|error| error.to_string())?;
+                    let _file_lock = storage::lock_instance(&path).map_err(|error| error.to_string())?;
+                    let config = storage::read_instance(&path).map_err(|error| error.to_string())?;
+                    let active_credential = manager
+                        .vault
+                        .import_instance_if_needed(&manager.root, &instance_id)?;
+                    let readiness = manager.db.ensure_readiness(&instance_id, true)?;
+                    let existing_snapshots = snapshots::list(&path)
+                        .map_err(|error| error.to_string())?;
+                    let reusable_baseline = if let Some(baseline_id) =
+                        readiness.baseline_snapshot_id.as_deref()
+                    {
+                        if let Some(snapshot) = existing_snapshots
+                            .iter()
+                            .find(|snapshot| snapshot.id == baseline_id && snapshot.protected)
+                            .cloned()
+                        {
+                            manager
+                                .db
+                                .snapshot_record(&snapshot.id)?
+                                .filter(|record| {
+                                    record.instance_id == instance_id && record.protected
+                                })
+                                .map(|_| snapshot)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let snapshot = if let Some(snapshot) = reusable_baseline {
+                        manager.progress(
+                            &run_id,
+                            "recovering-finalization",
+                            0,
+                            0,
+                            "Reusing the existing protected readiness baseline",
+                            false,
+                            snapshot.archive_bytes,
+                            0,
+                            None,
+                        )?;
+                        snapshot
+                    } else {
+                        let request = CreateSnapshotRequest {
+                            instance_id: instance_id.clone(),
+                            name: "Protected baseline".into(),
+                            note: "Validated Windows installation before fellow assignment".into(),
+                            restart_after: false,
+                        };
+                        let snapshot = snapshots::create(
+                            &path,
+                            &config,
+                            &request,
+                            &token,
+                            |update| {
+                                let _ = manager.progress(
+                                    &run_id,
+                                    update.phase,
+                                    update.current,
+                                    update.total,
+                                    &update.message,
+                                    update.cancellable,
+                                    update.output_bytes,
+                                    update.bytes_per_second,
+                                    update.eta_seconds,
+                                );
+                            },
+                        )
+                        .map_err(|error| match error {
+                            AppError::Cancelled => "__cancelled__".into(),
+                            other => other.to_string(),
+                        })?;
+                        let snapshot = snapshots::update_metadata(
+                            &path,
+                            &snapshot.id,
+                            SnapshotOwner::Admin,
+                            true,
+                            false,
+                            &actor.id,
+                            Some(active_credential.clone()),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        manager.db.upsert_snapshot(&SnapshotRecord {
+                            snapshot_id: snapshot.id.clone(),
+                            instance_id: instance_id.clone(),
+                            owner_kind: "admin".into(),
+                            owner_id: actor.id.clone(),
+                            protected: true,
+                            fellow_visible: false,
+                            credential_revision: Some(active_credential),
+                            created_at: snapshot.created_at.clone(),
+                        })?;
+                        snapshot
+                    };
+                    manager.db.update_readiness(
+                        &instance_id,
+                        "preparing",
+                        true,
+                        true,
+                        false,
+                        Some(&snapshot.id),
+                    )?;
+                    drop(_file_lock);
+                    manager.progress(
+                        &run_id,
+                        "detaching-media",
+                        0,
+                        0,
+                        "Removing installation media and the one-time package mount",
+                        false,
+                        snapshot.archive_bytes,
+                        0,
+                        None,
+                    )?;
+                    let finalized = engine::finalize_provisioning(&manager.root, &instance_id)
+                        .map_err(|error| error.to_string())?;
+                    let final_state = if manager
+                        .db
+                        .access_grant_for_instance(&instance_id)?
+                        .is_some_and(|grant| grant.enabled)
+                    {
+                        "assigned"
+                    } else {
+                        "ready"
+                    };
+                    manager.db.update_readiness(
+                        &instance_id,
+                        final_state,
+                        true,
+                        true,
+                        true,
+                        Some(&snapshot.id),
+                    )?;
+                    manager.audit(
+                        &actor,
+                        Some(&instance_id),
+                        "instance.finalize",
+                        "success",
+                        &format!("protected baseline {} ready; provisioning media detached", snapshot.id),
+                    )?;
+                    Ok(json!({ "instance": finalized, "baselineSnapshot": snapshot, "leftStopped": true }))
+                });
+                if manager
+                    .db
+                    .job(&run_id)?
+                    .is_some_and(|job| job.status != "succeeded")
+                {
+                    if let Ok(readiness) = manager.db.ensure_readiness(&instance_id, true) {
+                        let _ = manager.db.update_readiness(
+                            &instance_id,
+                            "needs-attention",
+                            readiness.package_staged,
+                            readiness.rdp_verified,
+                            readiness.media_detached,
+                            readiness.baseline_snapshot_id.as_deref(),
+                        );
+                    }
+                }
+                manager.cancellations.lock().unwrap().remove(&run_id);
+                Ok::<(), String>(())
+            })
+            .await;
             if let Err(error) = task {
                 let _ = failure_manager.fail(
                     &job_id,

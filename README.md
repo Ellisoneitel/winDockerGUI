@@ -1,121 +1,142 @@
 # WinDocker GUI
 
-WinDocker is a Linux control plane for administrator-managed Windows virtual machines. An administrator uploads installation media, configures a VM, and assigns a private workspace link. The assigned fellow signs in, explicitly starts the VM, and opens an automatically authenticated Windows desktop in a browser.
+WinDocker GUI is a Linux control plane for administrator-managed Windows virtual machines. It creates isolated [dockur/windows](https://github.com/dockur/windows) workloads, exposes each desktop through an encrypted browser session, and gives each assigned tester a small self-service control panel.
 
-The repository contains two compatible interfaces:
+The server-demo deployment is designed for one headless Linux server:
 
-- a browser control plane for a single Linux server, administrators, and per-VM fellow workspaces;
-- the original Tauri desktop application for local instance management during migration.
+- administrators use `https://admin-vms.ellisoneitel.com` to create and prepare VMs;
+- testers use stable links under `https://vms.ellisoneitel.com/v/<workspace-id>`;
+- opening a workspace never starts its VM;
+- Cloudflare Access verifies an approved email before the application accepts a login;
+- each VM is bound to one verified tester email, while application administrators retain audited access;
+- the LAN-only fallback is `https://10.0.0.148:8443` and is administrator-only.
 
-No Windows media, VM disks, credentials, payloads, snapshots, or runtime instance data are included in Git.
+No Windows ISO, application package, VM disk, snapshot, credential, generated certificate, or runtime database is included in Git.
 
-## What is implemented
+## Implemented workflow
 
-- Browser administrator console with a one-time bootstrap administrator.
-- Browser upload of one Windows ISO and an optional single file or folder payload. Imports are copied into the instance; no source folder remains live-mounted.
-- Durable SQLite jobs for imports, VM lifecycle actions, snapshots, restores, and undo operations.
-- One access assignment per VM with a separate workspace URL, username, password, optional expiration, immediate rotation, and session revocation.
-- Fellow workspace controls for Start, Stop, Restart, Open desktop, snapshot save/load, rename, delete, copyable support references, and Undo last restore.
-- Visiting a fellow URL never starts its VM.
-- Per-VM automatic power-down limits, disabled by default and enforced as a configurable maximum continuous runtime.
-- Automatic Windows desktop sign-in through Apache Guacamole using short-lived encrypted JSON authentication.
-- Cold Zstandard snapshots with checksums, live progress, safe cancellation, immutable IDs, mutable names/notes, and configurable fellow quotas (three by default).
-- Administrator-protected snapshots that can be explicitly published to a fellow without counting against their personal quota.
-- Transactional restores that preserve the prior disk, remain stopped after success, and retain up to three rollback disks.
-- Encrypted reversible Windows credentials, Argon2id account passwords, HttpOnly sessions, CSRF protection, login throttling, and an audit log.
-- Per-VM relay topology with no directly published guest ports.
-- A fail-closed host firewall guard that blocks guests from the Linux host, control networks, other VMs, LAN/private ranges, carrier-grade NAT, and link-local destinations while retaining normal public internet access.
-- Private HTTPS ingress on one LAN server with a generated self-signed certificate. Public-domain deployment and organization SSO are intentionally later stages.
+### Administrator surface
 
-## Requirements
+- Bootstrap one administrator, force a password change at first login, and add more equal administrators later.
+- Scan a read-only server media directory containing one or more Windows ISOs and `.msix` package versions. There is no browser media-upload endpoint.
+- Create a Windows 11 Pro VM with configurable disk, RAM, and processors. Disk capacity defaults to 64 GB.
+- Reference the selected ISO from central server storage and copy the selected package once, preserving its original filename, to `C:\OEM\Payload` for manual installation.
+- Reveal the generated local Windows credentials only after re-entering the administrator password.
+- Track preparation as Draft, Installing, Preparing, Ready, Assigned, or Needs attention.
+- Finalize only after package staging and browser RDP validation. Finalization creates a protected baseline, detaches provisioning media, leaves the VM stopped, and marks it Ready.
+- Block assignment before Ready unless an administrator supplies an explicit audited override reason.
+- Assign a VM to one Cloudflare-authenticated email, rotate or revoke its workspace credentials, and optionally set an expiration. Access is unlimited by default.
+- See whether a tester has the workspace page open or an active browser desktop before performing a disruptive operation.
+- Configure Start, Stop, Restart, snapshot quota, clipboard availability, clipboard default, and an optional maximum continuous runtime. Automatic power-down defaults to Never.
 
-- A Linux x86-64 host with hardware virtualization enabled.
-- `/dev/kvm` available to Docker workloads.
+### Tester surface
+
+- Sign in through Cloudflare email authentication and then the VM-specific link credentials.
+- Explicitly Start, Stop, or Restart the assigned VM. Page visits never trigger power changes.
+- Open a short-lived Apache Guacamole RDP session that automatically supplies the local Windows account.
+- Save, rename, restore, delete, and copy the stable ID of personal snapshots, subject to administrator policy.
+- See administrator-protected snapshots that were deliberately published to the workspace.
+- Undo the last restore if the restored state is unsuitable.
+- Confirm that saving a running VM snapshot stops it; choose whether it should start again afterward. The restart option defaults on and remains editable during safe job phases.
+- Enable bidirectional text clipboard only when the administrator allows it. The setting applies to the next connection or reconnect. File transfer is always disabled.
+
+Testers cannot upload files, select server media, view Windows credentials, change VM hardware, assign users, or bypass readiness policy.
+
+## Security boundaries
+
+- Cloudflare Tunnel publishes two hostnames without opening an inbound public port or creating a DNS record per VM.
+- Cloudflare Access is the outer identity layer. The origin independently validates the RS256 Access JWT issuer, audience, expiry, signature, and email.
+- Application sessions are HttpOnly, secure, CSRF-protected, and idle-independent. The selected Cloudflare Access session duration for this demo is one month.
+- Guacamole connection descriptions are encrypted, signed, and expire after 60 seconds. Guest RDP/VNC ports are not published on the host.
+- Each VM receives a private bridge and limited relay containers. A fail-closed host network guard permits public internet egress while denying the Linux host, Docker control networks, other VMs, LAN/private ranges, link-local networks, and reserved destinations.
+- VM Start and Restart are blocked if network isolation is unhealthy. Running VMs are stopped if guard health is lost.
+- The controller reaches Docker through a dedicated API-filtering socket proxy. This reduces exposure but does not remove Docker-equivalent host authority; a dedicated host remains the recommended production boundary.
+- The demo has no backup subsystem. Snapshots are restore points inside the same host and are not backups.
+
+Read [Security model](docs/security.md) before deployment.
+
+## Server requirements
+
+- Linux x86-64 with hardware virtualization enabled.
 - Docker Engine and Docker Compose v2.
-- Enough host RAM and storage for the chosen concurrent VM count.
-- A legally obtained Windows ISO supplied by the administrator.
+- `/dev/kvm` readable and writable by Docker workloads.
+- The reserved address `10.0.0.148` on the server for the LAN fallback, or deliberate configuration changes before bootstrap.
+- NVMe-backed storage for `/var/lib/windocker-v21-demo` and `/srv/windocker-v21-demo/media`.
+- At least 100 GB free beyond the current operation's storage requirement.
+- A legally obtained multi-edition Windows ISO and one or more `.msix` packages supplied by the operator.
+- A Cloudflare-managed domain and a remotely managed Cloudflare Tunnel.
 
-The Windows runtime is based on [dockur/windows](https://github.com/dockur/windows). Browser desktop streaming uses [Apache Guacamole 1.6.0](https://guacamole.apache.org/doc/gug/guacamole-docker.html).
+The deployment explicitly rejects mergerfs for its data and media roots and uses namespaced container, network, bridge, and firewall identifiers to avoid the server's unrelated Docker workloads.
 
-## Private single-server quick start
+## Safe preparation order
 
-This deployment is intended for a trusted physical LAN and uses a self-signed certificate. Browser certificate warnings are expected until a trusted certificate is installed.
+These commands prepare configuration; only the final `docker compose up` command starts the demo.
 
-```bash
-cd deploy
-./bootstrap-private.sh windocker.local /var/lib/windocker
-```
+1. Complete the two-app Cloudflare setup in [Cloudflare demo setup](docs/cloudflare-demo.md). Record the tunnel token and both Access audience tags.
+2. Review and, if necessary, change the values in [`deploy/.env.example`](deploy/.env.example).
+3. Generate local configuration and secrets:
 
-Add `windocker.local` to local DNS or each administrator machine's hosts file, then start the stack:
+   ```bash
+   sudo ./deploy/bootstrap-private.sh
+   ```
 
-```bash
-docker compose --env-file .env -f compose.yaml up -d --build
-```
+4. Copy only the top-level `.iso` and `.msix` files from the operator staging directory. Existing destination files are never overwritten:
 
-Open `https://windocker.local`, accept the private certificate warning, and sign in with the bootstrap credentials entered by the script. After the first successful sign-in, remove the two `WINDOCKER_BOOTSTRAP_*` lines from `deploy/.env`, then recreate the controller so the plaintext bootstrap password is no longer present in its environment:
+   ```bash
+   sudo ./deploy/stage-media.sh /home/ellisoneitel/docs /srv/windocker-v21-demo/media
+   ```
 
-```bash
-docker compose --env-file .env -f compose.yaml up -d --force-recreate controller
-```
+5. Run the read-only host preflight. It checks KVM, storage, mergerfs, the fixed 100 GB reserve, media, port `8443`, the local IP, planned Docker subnets, container-name conflicts, and Compose rendering:
 
-Read [Private deployment](docs/private-deployment.md) before enrolling a VM. In particular, the controller's Docker socket access is equivalent to root authority on the host and the network guard must remain healthy.
+   ```bash
+   sudo ./deploy/preflight-server-demo.sh
+   ```
 
-## Fellow workflow
+6. Only after reviewing the preflight result, build and start the isolated stack:
 
-1. The administrator installs and prepares Windows, then creates or rotates an access assignment.
-2. The administrator sends the generated workspace URL, username, and one-time-displayed password through an appropriate private channel.
-3. The fellow opens the URL and signs in. The VM remains stopped until Start is selected.
-4. Open desktop creates a short-lived browser session and signs into the configured local Windows administrator account automatically.
-5. Before a risky test, Save snapshot warns that a running VM must restart. “Start the VM again when the snapshot is ready” defaults on and remains editable until finalization.
-6. Loading a snapshot leaves the VM stopped. If the result is unsuitable, Undo last restore returns to the immediately preceding disk.
-7. The fellow can copy a stable snapshot reference when reporting a test state to an administrator.
+   ```bash
+   docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build
+   ```
 
-Fellows have no file-upload endpoint or UI. Only an administrator can import media when creating a VM.
+The repository does not run this deployment automatically. Read [Server-demo deployment](docs/private-deployment.md) for the full staged rollout and rollback procedure.
 
-## Desktop application
+## First VM
 
-The existing local application remains available:
-
-```bash
-npm ci
-npm run tauri dev
-```
-
-For a packaged local install, use the existing build workflow:
-
-```bash
-./scripts/check-host.sh
-./scripts/build-container.sh
-```
-
-The desktop interface manages the same instance directory format, but server-enrolled instances should be managed from one interface at a time.
+1. Sign in at the administrator hostname with the bootstrap email and temporary password, then set a new password.
+2. Remove `WINDOCKER_BOOTSTRAP_PASSWORD` from `deploy/.env` and recreate only the controller.
+3. Rescan the read-only media catalog and create a VM. Windows 11 Pro, `en-US`, and the local account `winDocker` are configured defaults; Pacific time is an explicit administrator verification during finalization.
+4. Start the VM and finish Windows installation through the administrator installation console.
+5. Confirm the package exists at `C:\OEM\Payload\<original-filename>`; install it manually if the test image requires it.
+6. Open the encrypted RDP desktop once so the control plane records RDP readiness.
+7. Review the finalization checklist and finalize. The resulting protected baseline is the recovery point if a later restore fails.
+8. Assign the Ready VM to the tester's exact Cloudflare-authenticated email and share its path link, username, and generated password through a private channel.
 
 ## Validation
 
-Run the complete isolated test build:
-
-```bash
-./scripts/test-container.sh
-```
-
-It runs frontend tests, the desktop Rust test suite, and the server-feature Rust suite. Repository safety checks reject tracked VM media, runtime state, credentials, oversized files, and recognizable secrets:
+Run the repository's isolated checks without deploying the stack:
 
 ```bash
 ./scripts/check-repository.sh
+./scripts/test-container.sh
+docker compose --env-file deploy/.env.example -f deploy/compose.yaml config --quiet
 ```
+
+CI also builds and smoke-tests the packaged controller, exercises the network guard in an isolated container namespace, and rejects tracked media, secrets, runtime state, and files larger than 10 MiB.
 
 ## Documentation
 
-- [Architecture](docs/architecture.md)
-- [Private deployment](docs/private-deployment.md)
+- [Architecture and state model](docs/architecture.md)
+- [Cloudflare demo setup](docs/cloudflare-demo.md)
+- [Server-demo deployment](docs/private-deployment.md)
 - [Security model](docs/security.md)
 - [Operations and recovery](docs/operations.md)
 - [HTTP API](docs/api.md)
 
 ## Current boundaries
 
-- Linux/KVM is the supported server platform.
-- The first deployment supports one server and one bootstrap administrator.
-- One active fellow is expected per VM.
-- Automatic power-down defaults to never; administrators may configure a 1-minute to 7-day continuous-runtime limit per VM.
-- Public DNS, trusted ACME certificates, port 443 internet exposure, organization SSO, multi-server scheduling, and high availability are later phases.
+- One Linux/KVM server; no scheduler, clustering, or high availability.
+- One active tester is expected per VM.
+- Administrators have one equal role rather than granular RBAC.
+- Cloudflare email OTP and a fixed email list are used for the demo; organization SSO is a future identity-provider change.
+- No tester file delivery, browser upload, direct RDP port, automated application installation, automated backups, or public inbound listener.
+- Presets, multi-host placement, trusted local certificates, and production disaster recovery remain future work.

@@ -177,7 +177,9 @@ where
         ));
     }
     let allocated = storage::allocated_directory_size(&windows);
-    let required = allocated.saturating_add(512 * 1024 * 1024);
+    let required = allocated
+        .saturating_add(512 * 1024 * 1024)
+        .saturating_add(100 * 1024 * 1024 * 1024);
     let free =
         fs2::available_space(instance_path).map_err(|error| AppError::io(instance_path, error))?;
     if free < required {
@@ -440,7 +442,9 @@ where
     } else {
         u64::from(snapshot.disk_gb) * 1024 * 1024 * 1024
     };
-    let required = restore_bytes.saturating_add(512 * 1024 * 1024);
+    let required = restore_bytes
+        .saturating_add(512 * 1024 * 1024)
+        .saturating_add(100 * 1024 * 1024 * 1024);
     let free =
         fs2::available_space(instance_path).map_err(|error| AppError::io(instance_path, error))?;
     if free < required {

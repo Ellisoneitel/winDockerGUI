@@ -344,9 +344,20 @@ where
         }
     };
 
-    let required = iso_bytes
+    let iso_required = if request.iso_transfer == TransferMode::Reference {
+        0
+    } else {
+        iso_bytes
+    };
+    let dispatcher_reserve = if request.iso_transfer == TransferMode::Reference {
+        100 * 1024 * 1024 * 1024
+    } else {
+        0
+    };
+    let required = iso_required
         .saturating_add(payload_bytes)
-        .saturating_add(512 * 1024 * 1024);
+        .saturating_add(512 * 1024 * 1024)
+        .saturating_add(dispatcher_reserve);
     let free = fs2::available_space(root).map_err(|error| AppError::io(root, error))?;
     if free < required {
         return Err(AppError::Validation(format!(
@@ -369,12 +380,29 @@ where
     fs::create_dir_all(staging.join("rollbacks"))
         .map_err(|error| AppError::io(staging.join("rollbacks"), error))?;
 
-    progress("iso", 0, iso_bytes, "Copying Windows ISO");
-    let iso_hash = copy_file_hashed(
-        &iso_canonical,
-        &staging.join("media/windows.iso"),
-        |current| progress("iso", current, iso_bytes, "Copying Windows ISO"),
-    )?;
+    let iso_destination = staging.join("media/windows.iso");
+    let iso_hash = if request.iso_transfer == TransferMode::Reference {
+        progress("iso", 0, iso_bytes, "Referencing the central Windows ISO");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&iso_canonical, &iso_destination)
+            .map_err(|error| AppError::io(&iso_destination, error))?;
+        #[cfg(not(unix))]
+        fs::hard_link(&iso_canonical, &iso_destination)
+            .map_err(|error| AppError::io(&iso_destination, error))?;
+        hash_file(&iso_canonical, |current| {
+            progress(
+                "iso",
+                current,
+                iso_bytes,
+                "Verifying the central Windows ISO",
+            )
+        })?
+    } else {
+        progress("iso", 0, iso_bytes, "Copying Windows ISO");
+        copy_file_hashed(&iso_canonical, &iso_destination, |current| {
+            progress("iso", current, iso_bytes, "Copying Windows ISO")
+        })?
+    };
 
     let mut cleanup_after_commit = Vec::new();
     if request.iso_transfer == TransferMode::Move {
@@ -621,6 +649,28 @@ where
     output
         .sync_all()
         .map_err(|error| AppError::io(destination, error))?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+pub fn hash_file<F>(source: &Path, mut progress: F) -> AppResult<String>
+where
+    F: FnMut(u64),
+{
+    let mut input = File::open(source).map_err(|error| AppError::io(source, error))?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut read_total = 0_u64;
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .map_err(|error| AppError::io(source, error))?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+        read_total = read_total.saturating_add(read as u64);
+        progress(read_total);
+    }
     Ok(hex::encode(hash.finalize()))
 }
 

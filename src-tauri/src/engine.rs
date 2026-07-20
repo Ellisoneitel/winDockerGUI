@@ -96,6 +96,11 @@ where
 
     let id = Uuid::new_v4().to_string();
     let short_id = id.split('-').next().unwrap_or("instance");
+    let runtime_prefix = if dispatcher_mode {
+        docker::dispatcher_runtime_prefix()
+    } else {
+        "windocker".into()
+    };
     let staging = root.join(format!(".creating-{id}"));
     let destination = root.join(&id);
     fs::create_dir(&staging).map_err(|error| AppError::io(&staging, error))?;
@@ -123,8 +128,8 @@ where
             created_at: timestamp.clone(),
             updated_at: timestamp,
             image: DOCKUR_IMAGE.into(),
-            compose_project: format!("windocker-{short_id}"),
-            container_name: format!("windocker-{short_id}"),
+            compose_project: format!("{runtime_prefix}-{short_id}"),
+            container_name: format!("{runtime_prefix}-{short_id}"),
             disk_gb: request.disk_gb,
             ram_gb: request.ram_gb,
             cpu_cores: request.cpu_cores,
@@ -138,6 +143,10 @@ where
             iso_bytes: imported.iso_bytes,
             iso_sha256: imported.iso_sha256,
             payload: imported.payload,
+            windows_edition: "Windows 11 Pro".into(),
+            provisioning_finalized: false,
+            iso_media_id: request.iso_media_id,
+            package_media_id: request.package_media_id,
         };
         let credentials = Credentials {
             windows_password: request.windows_password,
@@ -246,6 +255,78 @@ pub fn update_instance(
     }
     storage::write_instance(&path, &config)?;
     let _ = storage::append_audit(&path, "settings", "Instance settings updated");
+    summarize(&path, config)
+}
+
+pub fn finalize_provisioning(root: &Path, instance_id: &str) -> AppResult<InstanceSummary> {
+    let path = storage::instance_path(root, instance_id)?;
+    let _instance_lock = storage::lock_instance(&path)?;
+    let mut config = storage::read_instance(&path)?;
+    let (runtime, detail) = docker::runtime_state(&path, &config);
+    if runtime != RuntimeState::Stopped {
+        return Err(AppError::InvalidState(format!(
+            "{detail}; stop the VM before finalizing installation media"
+        )));
+    }
+    if config.payload.kind != crate::models::PayloadKind::File {
+        return Err(AppError::Validation(
+            "the selected application package was not staged for this VM".into(),
+        ));
+    }
+
+    let package_name = config.payload.source_name.as_deref().ok_or_else(|| {
+        AppError::Validation("the staged application package filename is missing".into())
+    })?;
+    let package_name_path = Path::new(package_name);
+    if package_name_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        != Some(package_name)
+    {
+        return Err(AppError::Validation(
+            "the staged application package filename is unsafe".into(),
+        ));
+    }
+    let package_path = path.join("oem/Payload").join(package_name);
+    let package_metadata =
+        fs::symlink_metadata(&package_path).map_err(|error| AppError::io(&package_path, error))?;
+    if !package_metadata.file_type().is_file() {
+        return Err(AppError::Validation(
+            "the staged application package is not a regular file".into(),
+        ));
+    }
+    if package_metadata.len() != config.payload.total_bytes {
+        return Err(AppError::Validation(
+            "the staged application package size no longer matches its import manifest".into(),
+        ));
+    }
+    if let Some(expected_hash) = config.payload.sha256.as_deref() {
+        let actual_hash = storage::hash_file(&package_path, |_| {})?;
+        if actual_hash != expected_hash {
+            return Err(AppError::Validation(
+                "the staged application package no longer matches its import manifest".into(),
+            ));
+        }
+    }
+
+    config.provisioning_finalized = true;
+    config.updated_at = Utc::now().to_rfc3339();
+    // Rewriting the finalized topology and removing the ISO are deliberately
+    // idempotent. If a later database update fails, the administrator can retry
+    // finalization without recreating or weakening the protected baseline.
+    docker::write_dispatcher_runtime_files(&path, &config)?;
+    storage::write_instance(&path, &config)?;
+    let iso_link = path.join("media/windows.iso");
+    match fs::symlink_metadata(&iso_link) {
+        Ok(_) => fs::remove_file(&iso_link).map_err(|error| AppError::io(&iso_link, error))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(AppError::io(&iso_link, error)),
+    }
+    let _ = storage::append_audit(
+        &path,
+        "provisioning-finalized",
+        "Installation ISO and one-time OEM mount removed from the runtime",
+    );
     summarize(&path, config)
 }
 
@@ -376,6 +457,12 @@ fn validate_resources(root: &Path, disk_gb: u16, ram_gb: u16, cpu_cores: u16) ->
             "this host exposes only {} logical processors",
             host.cpu_threads
         )));
+    }
+    const HOST_RESERVE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+    if host.storage_free_bytes < HOST_RESERVE_BYTES {
+        return Err(AppError::Validation(
+            "the server has less than the required 100 GB host-storage reserve".into(),
+        ));
     }
     Ok(())
 }

@@ -11,7 +11,9 @@ WORKDIR /src
 COPY src-tauri/Cargo.toml src-tauri/Cargo.lock ./src-tauri/
 COPY src-tauri/build.rs ./src-tauri/build.rs
 COPY src-tauri/src ./src-tauri/src
-RUN cargo build --locked --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --bin windocker-server
+RUN --mount=type=cache,id=windocker-controller-target,target=/src/src-tauri/target \
+    cargo build --locked --manifest-path src-tauri/Cargo.toml --release --no-default-features --features server --bin windocker-server \
+    && cp src-tauri/target/release/windocker-server /tmp/windocker-server
 
 FROM docker:29-cli AS docker-cli
 
@@ -21,7 +23,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
-COPY --from=server-build /src/src-tauri/target/release/windocker-server /usr/local/bin/windocker-server
+COPY --from=server-build /tmp/windocker-server /usr/local/bin/windocker-server
 COPY --from=web-build /src/dist /opt/windocker/web
 ENV WINDOCKER_WEB_ROOT=/opt/windocker/web
 EXPOSE 3000

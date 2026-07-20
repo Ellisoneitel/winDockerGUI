@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_DISK_GB: u16 = 64;
 pub const MIN_DISK_GB: u16 = 64;
@@ -13,6 +13,7 @@ pub const DOCKUR_IMAGE: &str =
 pub enum TransferMode {
     Copy,
     Move,
+    Reference,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,6 +53,10 @@ pub struct CreateInstanceRequest {
     pub web_port: Option<u16>,
     pub rdp_port: Option<u16>,
     pub web_password: Option<String>,
+    #[serde(default)]
+    pub iso_media_id: Option<String>,
+    #[serde(default)]
+    pub package_media_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +111,18 @@ pub struct InstanceConfig {
     pub iso_bytes: u64,
     pub iso_sha256: String,
     pub payload: PayloadManifest,
+    #[serde(default = "default_windows_edition")]
+    pub windows_edition: String,
+    #[serde(default)]
+    pub provisioning_finalized: bool,
+    #[serde(default)]
+    pub iso_media_id: Option<String>,
+    #[serde(default)]
+    pub package_media_id: Option<String>,
+}
+
+fn default_windows_edition() -> String {
+    "Windows 11 Pro".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

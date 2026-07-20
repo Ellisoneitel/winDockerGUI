@@ -367,17 +367,31 @@ pub fn dispatcher_relay_host(config: &InstanceConfig, protocol: &str) -> AppResu
             "desktop protocol must be rdp or vnc".into(),
         ));
     }
-    let short = config.id.split('-').next().unwrap_or("instance");
-    Ok(format!("windocker-{protocol}-{short}"))
+    Ok(format!("{}-{protocol}", config.compose_project))
 }
 
 #[cfg(any(feature = "server", test))]
 pub fn dispatcher_compose_yaml(config: &InstanceConfig) -> String {
     let short = config.id.split('-').next().unwrap_or("instance");
-    let bridge_name = format!("wd{}", short.chars().take(11).collect::<String>());
-    let vm_network = format!("windocker-vm-{short}");
-    let rdp_relay = format!("windocker-rdp-{short}");
-    let vnc_relay = format!("windocker-vnc-{short}");
+    let bridge_prefix = safe_runtime_identifier("WINDOCKER_BRIDGE_PREFIX", "wd", 4);
+    let bridge_name = format!(
+        "{}{}",
+        bridge_prefix,
+        short
+            .chars()
+            .take(15_usize.saturating_sub(bridge_prefix.len()))
+            .collect::<String>()
+    );
+    let stream_network =
+        safe_runtime_identifier("WINDOCKER_STREAM_NETWORK", "windocker-stream", 63);
+    let vm_network = format!("{}-vm", config.compose_project);
+    let rdp_relay = format!("{}-rdp", config.compose_project);
+    let vnc_relay = format!("{}-vnc", config.compose_project);
+    let provisioning_mounts = if config.provisioning_finalized {
+        String::new()
+    } else {
+        "      - ./media/windows.iso:/boot.iso:ro\n      - ./oem:/oem:ro\n".into()
+    };
     format!(
         r#"name: {project}
 services:
@@ -413,8 +427,7 @@ services:
       vm:
     volumes:
       - ./windows:/storage
-      - ./media/windows.iso:/boot.iso:ro
-      - ./oem:/oem:ro
+{provisioning_mounts}
     labels:
       com.windocker.managed: "true"
       com.windocker.instance: "{instance_id}"
@@ -472,14 +485,39 @@ networks:
       com.windocker.instance: "{instance_id}"
       com.windocker.role: "guest-egress"
   stream:
-    name: windocker-stream
+    name: {stream_network}
     external: true
 "#,
         project = config.compose_project,
         image = DOCKUR_IMAGE,
         container = config.container_name,
         instance_id = config.id,
+        provisioning_mounts = provisioning_mounts,
+        stream_network = stream_network,
     )
+}
+
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub fn dispatcher_runtime_prefix() -> String {
+    safe_runtime_identifier("WINDOCKER_RUNTIME_PREFIX", "windocker", 40)
+}
+
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+fn safe_runtime_identifier(variable: &str, default: &str, max_length: usize) -> String {
+    std::env::var(variable)
+        .ok()
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= max_length
+                && value
+                    .chars()
+                    .next()
+                    .is_some_and(|character| character.is_ascii_alphanumeric())
+                && value.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+                })
+        })
+        .unwrap_or_else(|| default.into())
 }
 
 pub fn runtime_state(_instance_path: &Path, config: &InstanceConfig) -> (RuntimeState, String) {
@@ -930,6 +968,10 @@ mod tests {
                 total_bytes: 0,
                 sha256: None,
             },
+            windows_edition: "Windows 11 Pro".into(),
+            provisioning_finalized: false,
+            iso_media_id: None,
+            package_media_id: None,
         }
     }
 }

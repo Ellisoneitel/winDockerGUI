@@ -20,7 +20,9 @@ type Aes128CbcDec = cbc::Decryptor<Aes128>;
 pub struct GuacamoleBroker {
     client: Client,
     internal_base: String,
-    public_base: String,
+    admin_public_base: String,
+    fellow_public_base: String,
+    local_public_base: String,
     secret: [u8; 16],
 }
 
@@ -52,7 +54,9 @@ fn default_data_source() -> String {
 impl GuacamoleBroker {
     pub fn new(
         internal_base: String,
-        public_base: String,
+        admin_public_base: String,
+        fellow_public_base: String,
+        local_public_base: String,
         secret_hex: &str,
     ) -> Result<Self, String> {
         let decoded = hex::decode(secret_hex.trim())
@@ -66,7 +70,9 @@ impl GuacamoleBroker {
                 .build()
                 .map_err(|error| error.to_string())?,
             internal_base: internal_base.trim_end_matches('/').to_string(),
-            public_base: public_base.trim_end_matches('/').to_string(),
+            admin_public_base: admin_public_base.trim_end_matches('/').to_string(),
+            fellow_public_base: fellow_public_base.trim_end_matches('/').to_string(),
+            local_public_base: local_public_base.trim_end_matches('/').to_string(),
             secret,
         })
     }
@@ -77,6 +83,9 @@ impl GuacamoleBroker {
         relay_hostname: &str,
         username: &str,
         password: &str,
+        fellow_surface: bool,
+        local_surface: bool,
+        clipboard_enabled: bool,
     ) -> Result<String, String> {
         let mut parameters = BTreeMap::new();
         parameters.insert("hostname".into(), relay_hostname.into());
@@ -91,20 +100,41 @@ impl GuacamoleBroker {
         parameters.insert("enable-drive".into(), "false".into());
         parameters.insert("disable-upload".into(), "true".into());
         parameters.insert("disable-download".into(), "true".into());
+        parameters.insert("disable-copy".into(), (!clipboard_enabled).to_string());
+        parameters.insert("disable-paste".into(), (!clipboard_enabled).to_string());
         parameters.insert("enable-audio".into(), "true".into());
-        self.exchange(session_name, "rdp", parameters).await
+        let public_base = if local_surface {
+            &self.local_public_base
+        } else if fellow_surface {
+            &self.fellow_public_base
+        } else {
+            &self.admin_public_base
+        };
+        self.exchange(session_name, "rdp", parameters, public_base)
+            .await
     }
 
     pub async fn vnc_url(
         &self,
         session_name: &str,
         relay_hostname: &str,
+        local_surface: bool,
     ) -> Result<String, String> {
         let mut parameters = BTreeMap::new();
         parameters.insert("hostname".into(), relay_hostname.into());
         parameters.insert("port".into(), "5900".into());
         parameters.insert("read-only".into(), "false".into());
-        self.exchange(session_name, "vnc", parameters).await
+        self.exchange(
+            session_name,
+            "vnc",
+            parameters,
+            if local_surface {
+                &self.local_public_base
+            } else {
+                &self.admin_public_base
+            },
+        )
+        .await
     }
 
     async fn exchange(
@@ -112,6 +142,7 @@ impl GuacamoleBroker {
         name: &str,
         protocol: &str,
         parameters: BTreeMap<String, String>,
+        public_base: &str,
     ) -> Result<String, String> {
         let login = JsonLogin {
             username: name.to_string(),
@@ -146,7 +177,7 @@ impl GuacamoleBroker {
         let client_id = URL_SAFE_NO_PAD.encode(format!("{name}\0c\0{}", token.data_source));
         Ok(format!(
             "{}/#/client/{client_id}?token={}",
-            self.public_base,
+            public_base,
             urlencoding::encode(&token.auth_token)
         ))
     }

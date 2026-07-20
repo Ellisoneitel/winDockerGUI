@@ -1,6 +1,6 @@
 [package]
 name = "windocker-gui"
-version = "2.0.0"
+version = "2.1.0"
 description = "A Linux control plane and local GUI for reproducible Dockur Windows instances"
 authors = ["WinDocker GUI contributors"]
 edition = "2021"
@@ -32,6 +32,8 @@ server = [
   "dep:chacha20poly1305",
   "dep:hmac",
   "dep:http",
+  "dep:ipnet",
+  "dep:jsonwebtoken",
   "dep:rand",
   "dep:reqwest",
   "dep:rusqlite",
@@ -49,7 +51,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 aes = { version = "0.8", optional = true }
 argon2 = { version = "0.5", optional = true }
-axum = { version = "0.7", features = ["multipart"], optional = true }
+axum = { version = "0.7", optional = true }
 base64 = { version = "0.22", optional = true }
 cbc = { version = "0.1", features = ["alloc", "block-padding"], optional = true }
 chrono = { version = "0.4", features = ["serde"] }
@@ -61,6 +63,8 @@ get_if_addrs = "0.5"
 hex = "0.4"
 hmac = { version = "0.12", optional = true }
 http = { version = "1", optional = true }
+ipnet = { version = "2", optional = true }
+jsonwebtoken = { version = "9", optional = true }
 rand = { version = "0.8", optional = true }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }

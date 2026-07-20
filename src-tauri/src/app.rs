@@ -573,6 +573,10 @@ fn create_instance_impl(
             iso_bytes: imported.iso_bytes,
             iso_sha256: imported.iso_sha256,
             payload: imported.payload,
+            windows_edition: "Windows 11 Pro".into(),
+            provisioning_finalized: false,
+            iso_media_id: request.iso_media_id,
+            package_media_id: request.package_media_id,
         };
         let credentials = Credentials {
             windows_password: request.windows_password,

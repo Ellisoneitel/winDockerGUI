@@ -1,4 +1,4 @@
-export type TransferMode = "copy" | "move";
+export type TransferMode = "copy" | "move" | "reference";
 export type PayloadKind = "none" | "file" | "folder";
 export type NetworkMode = "local" | "lan" | "allInterfaces";
 export type RuntimeState =
@@ -60,6 +60,10 @@ export interface InstanceConfig {
   isoBytes: number;
   isoSha256: string;
   payload: PayloadManifest;
+  windowsEdition: string;
+  provisioningFinalized: boolean;
+  isoMediaId?: string;
+  packageMediaId?: string;
 }
 
 export interface InstanceSummary extends InstanceConfig {
@@ -89,6 +93,8 @@ export interface CreateInstanceRequest {
   webPort?: number;
   rdpPort?: number;
   webPassword?: string;
+  isoMediaId?: string;
+  packageMediaId?: string;
 }
 
 export interface UpdateInstanceRequest {

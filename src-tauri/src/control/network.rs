@@ -26,13 +26,18 @@ pub struct NetworkGuardStatus {
 }
 
 pub fn status(required: bool) -> NetworkGuardStatus {
-    let stream_network_ready = docker_success(&["network", "inspect", "windocker-stream"]);
+    let stream_network = safe_name("WINDOCKER_STREAM_NETWORK", "windocker-stream");
+    let guard_container = safe_name(
+        "WINDOCKER_NETWORK_GUARD_CONTAINER",
+        "windocker-network-guard",
+    );
+    let stream_network_ready = docker_success(&["network", "inspect", &stream_network]);
     let guard_container_ready = Command::new("docker")
         .args([
             "inspect",
             "--format",
             "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}",
-            "windocker-network-guard",
+            &guard_container,
         ])
         .output()
         .ok()
@@ -42,7 +47,7 @@ pub fn status(required: bool) -> NetworkGuardStatus {
     let healthy = stream_network_ready && guard_container_ready;
     let detail = match (stream_network_ready, guard_container_ready) {
         (true, true) => "guest egress guard and private streaming network are ready".into(),
-        (false, _) => "the private windocker-stream network is missing".into(),
+        (false, _) => format!("the private {stream_network} network is missing"),
         (_, false) => "the host network guard is missing or unhealthy".into(),
     };
     NetworkGuardStatus {
@@ -57,6 +62,19 @@ pub fn status(required: bool) -> NetworkGuardStatus {
             .map(|value| value.to_string())
             .collect(),
     }
+}
+
+fn safe_name(variable: &str, default: &str) -> String {
+    std::env::var(variable)
+        .ok()
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+                })
+        })
+        .unwrap_or_else(|| default.into())
 }
 
 pub fn require_ready(required: bool) -> Result<(), String> {

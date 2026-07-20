@@ -4,85 +4,112 @@ umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="$ROOT/.env"
-HOSTNAME_VALUE="${1:-windocker.local}"
-DATA_ROOT_VALUE="${2:-/var/lib/windocker}"
+DATA_ROOT="${WINDOCKER_DATA_ROOT:-/var/lib/windocker-v21-demo}"
+MEDIA_ROOT="${WINDOCKER_MEDIA_ROOT:-/srv/windocker-v21-demo/media}"
+LOCAL_HOST="${WINDOCKER_LOCAL_ADMIN_HOST:-10.0.0.148}"
+ADMIN_HOST="${WINDOCKER_ADMIN_HOST:-admin-vms.ellisoneitel.com}"
+FELLOW_HOST="${WINDOCKER_FELLOW_HOST:-vms.ellisoneitel.com}"
+TEAM_DOMAIN="${WINDOCKER_CF_TEAM_DOMAIN:-https://ellisoneitel.cloudflareaccess.com}"
 
-if [[ ! "$HOSTNAME_VALUE" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] \
-  || [[ "$HOSTNAME_VALUE" == *..* ]]; then
-  echo "Hostname must be a valid DNS name or IPv4 address without spaces or shell characters." >&2
+if [[ $EUID -ne 0 ]]; then
+  echo "Run this one-time bootstrap with sudo so it can create $DATA_ROOT and $MEDIA_ROOT." >&2
   exit 1
 fi
-if [[ "$DATA_ROOT_VALUE" != /* || "$DATA_ROOT_VALUE" == "/" || "$DATA_ROOT_VALUE" == *$'\n'* || "$DATA_ROOT_VALUE" == *$'\r'* ]]; then
-  echo "Data root must be an absolute path other than /." >&2
-  exit 1
-fi
-
 if [[ -e "$ENV_FILE" ]]; then
   echo "Refusing to replace existing $ENV_FILE" >&2
   exit 1
 fi
 if [[ -e "$ROOT/certs/private.key" || -e "$ROOT/certs/private.crt" ]]; then
-  echo "Refusing to replace an existing private-preview certificate." >&2
+  echo "Refusing to replace an existing local fallback certificate." >&2
   exit 1
 fi
-if ! command -v openssl >/dev/null 2>&1; then
-  echo "OpenSSL is required to generate private-preview credentials and a certificate." >&2
+for command in openssl findmnt; do
+  command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 1; }
+done
+if ! [[ "$LOCAL_HOST" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+  echo "WINDOCKER_LOCAL_ADMIN_HOST must be an IPv4 address." >&2
+  exit 1
+fi
+for path in "$DATA_ROOT" "$MEDIA_ROOT"; do
+  if [[ "$path" != /* || "$path" == / || "$path" == *$'\n'* ]]; then
+    echo "Storage paths must be absolute directories other than /." >&2
+    exit 1
+  fi
+done
+
+read -r -p "Bootstrap administrator email: " ADMIN_EMAIL
+read -r -p "Bootstrap administrator display name [Bootstrap administrator]: " ADMIN_DISPLAY
+ADMIN_DISPLAY="${ADMIN_DISPLAY:-Bootstrap administrator}"
+read -r -s -p "Temporary bootstrap password (12+ characters): " ADMIN_PASSWORD
+echo
+if [[ ! "$ADMIN_EMAIL" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; then
+  echo "Enter a valid administrator email." >&2
+  exit 1
+fi
+if (( ${#ADMIN_PASSWORD} < 12 )); then
+  echo "Password must contain at least 12 characters." >&2
+  exit 1
+fi
+read -r -p "Cloudflare admin Access audience tag: " ADMIN_AUD
+read -r -p "Cloudflare fellow Access audience tag: " FELLOW_AUD
+read -r -s -p "Cloudflare tunnel token: " TUNNEL_TOKEN
+echo
+if [[ ! "$ADMIN_AUD" =~ ^[A-Za-z0-9_-]{20,}$ || ! "$FELLOW_AUD" =~ ^[A-Za-z0-9_-]{20,}$ || -z "$TUNNEL_TOKEN" ]]; then
+  echo "Both Access audience tags and the tunnel token are required." >&2
+  exit 1
+fi
+if [[ "$ADMIN_AUD" == "$FELLOW_AUD" ]]; then
+  echo "The administrator and fellow Access applications must have different audience tags." >&2
   exit 1
 fi
 
-read -r -p "Bootstrap administrator username [admin]: " ADMIN_USERNAME
-ADMIN_USERNAME="${ADMIN_USERNAME:-admin}"
-if [[ ! "$ADMIN_USERNAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$ ]]; then
-  echo "Administrator username must be 3-64 letters, numbers, dots, dashes, or underscores." >&2
-  exit 1
-fi
-read -r -s -p "Bootstrap administrator password (12+ characters): " ADMIN_PASSWORD
-echo
-if (( ${#ADMIN_PASSWORD} < 12 )); then
-  echo "Password must contain at least 12 characters." >&2
+DATA_FS="$(findmnt -n -o FSTYPE -T "$(dirname "$DATA_ROOT")")"
+MEDIA_FS="$(findmnt -n -o FSTYPE -T "$(dirname "$MEDIA_ROOT")")"
+if [[ "$DATA_FS" == fuse.mergerfs || "$MEDIA_FS" == fuse.mergerfs ]]; then
+  echo "Refusing to place demo data or media on mergerfs. Choose NVMe-backed paths." >&2
   exit 1
 fi
 
 MASTER_KEY="$(openssl rand -base64 32 | tr -d '\n')"
 JSON_SECRET="$(openssl rand -hex 16)"
-mkdir -p "$ROOT/certs" "$DATA_ROOT_VALUE/instances" "$DATA_ROOT_VALUE/inbox"
-chmod 0700 "$DATA_ROOT_VALUE" "$DATA_ROOT_VALUE/instances" "$DATA_ROOT_VALUE/inbox"
-if [[ "$HOSTNAME_VALUE" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-  IFS=. read -r octet1 octet2 octet3 octet4 <<< "$HOSTNAME_VALUE"
-  for octet in "$octet1" "$octet2" "$octet3" "$octet4"; do
-    if (( 10#$octet > 255 )); then
-      echo "IPv4 hostname contains an octet outside 0-255." >&2
-      exit 1
-    fi
-  done
-  CERT_SAN="IP:$HOSTNAME_VALUE"
-else
-  CERT_SAN="DNS:$HOSTNAME_VALUE"
-fi
+mkdir -p "$ROOT/certs" "$DATA_ROOT/instances" "$MEDIA_ROOT"
+chmod 0700 "$DATA_ROOT" "$DATA_ROOT/instances" "$MEDIA_ROOT"
 openssl req -x509 -newkey rsa:3072 -sha256 -days 365 -nodes \
   -keyout "$ROOT/certs/private.key" -out "$ROOT/certs/private.crt" \
-  -subj "/CN=$HOSTNAME_VALUE" -addext "subjectAltName=$CERT_SAN"
+  -subj "/CN=$LOCAL_HOST" -addext "subjectAltName=IP:$LOCAL_HOST"
 chmod 0600 "$ROOT/certs/private.key"
+chmod 0644 "$ROOT/certs/private.crt"
 
 dotenv_quote() {
-  local value="${1//\'/\\\'}"
+  local value="${1//\'/\'\\\'\'}"
   printf "'%s'" "$value"
 }
 
 {
-  printf 'WINDOCKER_HOSTNAME=%s\n' "$(dotenv_quote "$HOSTNAME_VALUE")"
-  echo "WINDOCKER_BIND_ADDRESS=0.0.0.0"
-  printf 'WINDOCKER_DATA_ROOT=%s\n' "$(dotenv_quote "$DATA_ROOT_VALUE")"
-  printf 'WINDOCKER_BOOTSTRAP_USERNAME=%s\n' "$(dotenv_quote "$ADMIN_USERNAME")"
+  printf 'WINDOCKER_ADMIN_HOST=%s\n' "$(dotenv_quote "$ADMIN_HOST")"
+  printf 'WINDOCKER_FELLOW_HOST=%s\n' "$(dotenv_quote "$FELLOW_HOST")"
+  printf 'WINDOCKER_LOCAL_ADMIN_HOST=%s\n' "$(dotenv_quote "$LOCAL_HOST")"
+  echo "WINDOCKER_LAN_CIDRS='10.0.0.0/24,127.0.0.1/32'"
+  printf 'WINDOCKER_DATA_ROOT=%s\n' "$(dotenv_quote "$DATA_ROOT")"
+  printf 'WINDOCKER_MEDIA_ROOT=%s\n' "$(dotenv_quote "$MEDIA_ROOT")"
+  printf 'WINDOCKER_CF_TEAM_DOMAIN=%s\n' "$(dotenv_quote "$TEAM_DOMAIN")"
+  printf 'WINDOCKER_CF_ADMIN_AUD=%s\n' "$(dotenv_quote "$ADMIN_AUD")"
+  printf 'WINDOCKER_CF_FELLOW_AUD=%s\n' "$(dotenv_quote "$FELLOW_AUD")"
+  printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$(dotenv_quote "$TUNNEL_TOKEN")"
+  printf 'WINDOCKER_BOOTSTRAP_EMAIL=%s\n' "$(dotenv_quote "$ADMIN_EMAIL")"
+  printf 'WINDOCKER_BOOTSTRAP_DISPLAY_NAME=%s\n' "$(dotenv_quote "$ADMIN_DISPLAY")"
   printf 'WINDOCKER_BOOTSTRAP_PASSWORD=%s\n' "$(dotenv_quote "$ADMIN_PASSWORD")"
   echo "WINDOCKER_MASTER_KEY=$MASTER_KEY"
   echo "GUACAMOLE_JSON_SECRET=$JSON_SECRET"
   echo "RUST_LOG=windocker_gui_lib=info,tower_http=info"
 } > "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
+if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+  chown "$SUDO_UID:$SUDO_GID" "$ENV_FILE"
+fi
 
-echo "Private preview configuration created."
-echo "Add '$HOSTNAME_VALUE' to local DNS (or each tester's hosts file), then run:"
-echo "  docker compose --env-file $ENV_FILE -f $ROOT/compose.yaml up -d --build"
-echo "After the first successful login, remove the two WINDOCKER_BOOTSTRAP_* lines from $ENV_FILE, then recreate the controller:"
-echo "  docker compose --env-file $ENV_FILE -f $ROOT/compose.yaml up -d --force-recreate controller"
+echo "Server-demo configuration created without starting any container."
+echo "Stage the ISO and .msix with:"
+echo "  sudo $ROOT/stage-media.sh /home/ellisoneitel/docs $MEDIA_ROOT"
+echo "Then run the read-only preflight:"
+echo "  sudo $ROOT/preflight-server-demo.sh"

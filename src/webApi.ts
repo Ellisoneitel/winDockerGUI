@@ -3,6 +3,9 @@ import type { InstanceSummary, SnapshotMetadata, UpdateInstanceRequest } from ".
 export interface SessionInfo {
   role: "admin" | "fellow";
   instanceId?: string;
+  identityEmail?: string;
+  adminOverride: boolean;
+  mustChangePassword: boolean;
   csrfToken: string;
   expiresAt: number;
 }
@@ -15,14 +18,62 @@ export interface InstancePolicy {
   fellowCanStop: boolean;
   fellowCanRestart: boolean;
   fellowCanSnapshot: boolean;
+  clipboardAllowed: boolean;
+  clipboardDefault: boolean;
   autoStopMinutes?: number | null;
   updatedAt: string;
 }
 
-export interface AutoStopStatus {
-  configuredMinutes?: number | null;
-  deadline?: string | null;
-  remainingSeconds?: number | null;
+export interface InstanceReadiness {
+  instanceId: string;
+  state: "draft" | "installing" | "preparing" | "ready" | "assigned" | "needs-attention";
+  packageStaged: boolean;
+  rdpVerified: boolean;
+  mediaDetached: boolean;
+  baselineSnapshotId?: string;
+  finalizedAt?: string;
+  assignmentOverrideReason?: string;
+  assignmentOverrideAt?: string;
+  assignmentOverrideBy?: string;
+  updatedAt: string;
+}
+
+export interface PresenceRecord {
+  sessionId: string;
+  instanceId: string;
+  actorKind: "admin" | "fellow";
+  email: string;
+  workspaceOpen: boolean;
+  desktopConnected: boolean;
+  connectedAt?: string;
+  lastSeenAt: string;
+}
+
+export interface MediaItem {
+  id: string;
+  kind: "iso" | "package";
+  filename: string;
+  relativePath: string;
+  bytes: number;
+  sha256: string;
+  modifiedAt: string;
+  versionLabel?: string;
+}
+
+export interface MediaIndex {
+  version: number;
+  scannedAt: string;
+  items: MediaItem[];
+}
+
+export interface AdminAccount {
+  id: string;
+  email: string;
+  displayName: string;
+  active: boolean;
+  mustChangePassword: boolean;
+  createdAt: string;
+  lastLoginAt?: string;
 }
 
 export interface AccessGrant {
@@ -30,6 +81,7 @@ export interface AccessGrant {
   instanceId: string;
   publicId: string;
   username: string;
+  assignedEmail: string;
   enabled: boolean;
   expiresAt?: number;
   credentialRevision: string;
@@ -47,15 +99,6 @@ export interface RestoreRecord {
   previousCredentialRevision?: string;
   used: boolean;
   createdAt: string;
-}
-
-export interface AdminInstance {
-  instance: InstanceSummary;
-  policy: InstancePolicy;
-  autoStop: AutoStopStatus;
-  access?: AccessGrant;
-  undo?: RestoreRecord;
-  activeJob?: JobRecord;
 }
 
 export interface JobRecord {
@@ -82,6 +125,23 @@ export interface JobRecord {
   finishedAt?: string;
 }
 
+export interface AutoStopStatus {
+  configuredMinutes?: number | null;
+  deadline?: string | null;
+  remainingSeconds?: number | null;
+}
+
+export interface AdminInstance {
+  instance: InstanceSummary;
+  policy: InstancePolicy;
+  readiness: InstanceReadiness;
+  presence: PresenceRecord[];
+  autoStop: AutoStopStatus;
+  access?: AccessGrant;
+  undo?: RestoreRecord;
+  activeJob?: JobRecord;
+}
+
 export interface FellowSnapshot extends SnapshotMetadata {
   ownerKind: "admin" | "fellow";
   protected: boolean;
@@ -93,32 +153,25 @@ export interface FellowSnapshot extends SnapshotMetadata {
 
 export interface FellowWorkspace {
   instance: InstanceSummary;
+  readiness: InstanceReadiness;
   policy: InstancePolicy;
   autoStop: AutoStopStatus;
   snapshots: FellowSnapshot[];
   undo?: RestoreRecord;
   desktopAvailable: boolean;
   activeJob?: JobRecord;
-}
-
-export interface UploadResult {
-  id: string;
-  kind: "iso" | "payload-file" | "payload-folder";
-  bytes: number;
-  fileCount: number;
-  displayName: string;
+  presence: PresenceRecord[];
+  adminConnected: boolean;
 }
 
 export interface AdminCreateRequest {
   name: string;
   description: string;
-  isoUploadId: string;
-  payloadUploadId?: string;
+  isoMediaId: string;
+  packageMediaId: string;
   diskGb: number;
   ramGb: number;
   cpuCores: number;
-  windowsUsername: string;
-  windowsPassword: string;
 }
 
 let csrfToken = "";
@@ -126,8 +179,10 @@ let csrfToken = "";
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = init.method?.toUpperCase() ?? "GET";
   const headers = new Headers(init.headers);
-  if (init.body && !(init.body instanceof FormData)) headers.set("content-type", "application/json");
-  if (!["GET", "HEAD", "OPTIONS"].includes(method) && csrfToken) headers.set("x-windocker-csrf", csrfToken);
+  if (init.body) headers.set("content-type", "application/json");
+  if (!["GET", "HEAD", "OPTIONS"].includes(method) && csrfToken) {
+    headers.set("x-windocker-csrf", csrfToken);
+  }
   const response = await fetch(`/api/v1${path}`, { ...init, headers, credentials: "same-origin" });
   if (!response.ok) {
     const body = await response.json().catch(() => undefined) as { error?: { message?: string } } | undefined;
@@ -149,68 +204,44 @@ async function login(path: string, body: object): Promise<SessionInfo> {
   return value;
 }
 
+const acknowledgement = (value = false) => `?acknowledgeActiveSession=${value}`;
+
 export const webApi = {
   session,
-  adminLogin: (username: string, password: string) => login("/auth/admin/login", { username, password }),
+  adminLogin: (email: string, password: string) => login("/auth/admin/login", { email, password }),
   fellowLogin: (publicId: string, username: string, password: string) => login("/auth/fellow/login", { publicId, username, password }),
+  changePassword: (currentPassword: string, newPassword: string) => request<void>("/auth/admin/change-password", { method: "POST", body: JSON.stringify({ currentPassword, newPassword }) }),
   logout: async () => { await request<void>("/auth/logout", { method: "POST" }); csrfToken = ""; },
   adminInstances: () => request<AdminInstance[]>("/admin/instances"),
   adminInstance: (id: string) => request<AdminInstance>(`/admin/instances/${id}`),
   adminCreate: (body: AdminCreateRequest) => request<JobRecord>("/admin/instances", { method: "POST", body: JSON.stringify(body) }),
   adminUpdate: (id: string, body: UpdateInstanceRequest) => request<InstanceSummary>(`/admin/instances/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
-  adminDelete: (id: string) => request<JobRecord>(`/admin/instances/${id}`, { method: "DELETE" }),
-  lifecycle: (scope: "admin" | "fellow", id: string | undefined, action: "start" | "stop" | "restart") => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/lifecycle/${action}` : `/fellow/lifecycle/${action}`, { method: "POST" }),
+  adminDelete: (id: string, acknowledge = false) => request<JobRecord>(`/admin/instances/${id}${acknowledgement(acknowledge)}`, { method: "DELETE" }),
+  lifecycle: (scope: "admin" | "fellow", id: string | undefined, action: "start" | "stop" | "restart", acknowledge = false) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/lifecycle/${action}${acknowledgement(acknowledge)}` : `/fellow/lifecycle/${action}`, { method: "POST" }),
   adminPolicy: (id: string, body: Omit<InstancePolicy, "instanceId" | "updatedAt">) => request<InstancePolicy>(`/admin/instances/${id}/policy`, { method: "PUT", body: JSON.stringify(body) }),
-  rotateAccess: (id: string, username?: string, expiresAt?: number) => request<{ grant: AccessGrant; password: string; workspaceUrl: string; shownOnce: boolean }>(`/admin/instances/${id}/access`, { method: "POST", body: JSON.stringify({ username, expiresAt }) }),
+  rotateAccess: (id: string, assignedEmail: string, username?: string, expiresAt?: number, overrideReason?: string) => request<{ grant: AccessGrant; password: string; workspaceUrl: string; shownOnce: boolean }>(`/admin/instances/${id}/access`, { method: "POST", body: JSON.stringify({ assignedEmail, username, expiresAt, overrideReason }) }),
   revokeAccess: (id: string) => request<void>(`/admin/instances/${id}/access`, { method: "DELETE" }),
+  finalize: (id: string, acknowledge = false) => request<JobRecord>(`/admin/instances/${id}/finalize`, { method: "POST", body: JSON.stringify({ acknowledgeActiveSession: acknowledge, confirmWindows11Pro: true, confirmPacificTime: true, confirmPackagePresent: true }) }),
+  revealCredentials: (id: string, currentPassword: string) => request<{ username: string; password: string; shownOnce: boolean }>(`/admin/instances/${id}/credentials/reveal`, { method: "POST", body: JSON.stringify({ currentPassword }) }),
+  adminPresence: (id: string, desktopConnected: boolean) => request<void>(`/admin/instances/${id}/presence`, { method: "POST", body: JSON.stringify({ desktopConnected }) }),
+  media: () => request<MediaIndex>("/admin/media"),
+  rescanMedia: () => request<MediaIndex>("/admin/media", { method: "POST" }),
+  admins: () => request<AdminAccount[]>("/admin/admins"),
+  createAdmin: (email: string, displayName: string) => request<{ account: AdminAccount; temporaryPassword: string; shownOnce: boolean }>("/admin/admins", { method: "POST", body: JSON.stringify({ email, displayName }) }),
+  setAdminActive: (id: string, active: boolean) => request<AdminAccount>(`/admin/admins/${id}`, { method: "PATCH", body: JSON.stringify({ active }) }),
+  resetAdminPassword: (id: string) => request<{ account: AdminAccount; temporaryPassword: string; shownOnce: boolean }>(`/admin/admins/${id}/reset-password`, { method: "POST" }),
   adminSnapshots: (id: string) => request<SnapshotMetadata[]>(`/admin/instances/${id}/snapshots`),
-  createSnapshot: (scope: "admin" | "fellow", id: string | undefined, body: { name: string; note: string; restartAfter: boolean; protected?: boolean; fellowVisible?: boolean }) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/snapshots` : "/fellow/snapshots", { method: "POST", body: JSON.stringify(body) }),
+  createSnapshot: (scope: "admin" | "fellow", id: string | undefined, body: { name: string; note: string; restartAfter: boolean; protected?: boolean; fellowVisible?: boolean; acknowledgeActiveSession?: boolean }) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/snapshots` : "/fellow/snapshots", { method: "POST", body: JSON.stringify(body) }),
   updateSnapshot: (scope: "admin" | "fellow", id: string | undefined, snapshotId: string, body: object) => request<SnapshotMetadata>(scope === "admin" ? `/admin/instances/${id}/snapshots/${snapshotId}` : `/fellow/snapshots/${snapshotId}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteSnapshot: (scope: "admin" | "fellow", id: string | undefined, snapshotId: string) => request<void>(scope === "admin" ? `/admin/instances/${id}/snapshots/${snapshotId}` : `/fellow/snapshots/${snapshotId}`, { method: "DELETE" }),
-  restoreSnapshot: (scope: "admin" | "fellow", id: string | undefined, snapshotId: string) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/snapshots/${snapshotId}/restore` : `/fellow/snapshots/${snapshotId}/restore`, { method: "POST" }),
-  undoRestore: (scope: "admin" | "fellow", id?: string) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/undo-restore` : "/fellow/undo-restore", { method: "POST" }),
-  desktop: (scope: "admin" | "fellow", id?: string, protocol = "rdp") => request<{ url: string }>(scope === "admin" ? `/admin/instances/${id}/desktop?protocol=${protocol}` : "/fellow/desktop", { method: "POST" }),
+  restoreSnapshot: (scope: "admin" | "fellow", id: string | undefined, snapshotId: string, acknowledge = false) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/snapshots/${snapshotId}/restore${acknowledgement(acknowledge)}` : `/fellow/snapshots/${snapshotId}/restore`, { method: "POST" }),
+  undoRestore: (scope: "admin" | "fellow", id?: string, acknowledge = false) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/undo-restore${acknowledgement(acknowledge)}` : "/fellow/undo-restore", { method: "POST" }),
+  desktop: (scope: "admin" | "fellow", id?: string, protocol = "rdp", clipboard = false) => request<{ url: string; clipboardEnabled: boolean }>(scope === "admin" ? `/admin/instances/${id}/desktop?protocol=${protocol}&clipboard=${clipboard}` : `/fellow/desktop?clipboard=${clipboard}`, { method: "POST" }),
   fellowWorkspace: () => request<FellowWorkspace>("/fellow/workspace"),
+  fellowPresence: (desktopConnected: boolean) => request<void>("/fellow/presence", { method: "POST", body: JSON.stringify({ desktopConnected }) }),
   job: (id: string) => request<JobRecord>(`/jobs/${id}`),
   activeJob: () => request<JobRecord | null>("/jobs-active"),
   cancelJob: (id: string) => request<void>(`/jobs/${id}/cancel`, { method: "POST" }),
   setJobRestart: (id: string, restartAfter: boolean) => request<void>(`/jobs/${id}/restart-after`, { method: "PUT", body: JSON.stringify({ restartAfter }) }),
   audit: (instanceId?: string) => request<Array<{ id: number; createdAt: string; actorKind: string; actorId: string; instanceId?: string; action: string; outcome: string; detail: string }>>(`/admin/audit${instanceId ? `?instance_id=${encodeURIComponent(instanceId)}` : ""}`),
 };
-
-export function uploadMedia(
-  kind: UploadResult["kind"],
-  files: File[],
-  onProgress: (percent: number) => void,
-): Promise<UploadResult> {
-  const paths = uploadPaths(kind, files);
-  const form = new FormData();
-  form.append("manifest", JSON.stringify({ kind, paths }));
-  files.forEach((file) => form.append("files", file));
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/v1/admin/media");
-    if (csrfToken) xhr.setRequestHeader("x-windocker-csrf", csrfToken);
-    xhr.upload.onprogress = (event) => event.lengthComputable && onProgress(Math.round((event.loaded / event.total) * 100));
-    xhr.onerror = () => reject(new Error("media upload was interrupted"));
-    xhr.onload = () => {
-      let body: UploadResult & { error?: { message?: string } };
-      try {
-        body = JSON.parse(xhr.responseText || "{}") as UploadResult & { error?: { message?: string } };
-      } catch {
-        reject(new Error(`upload returned an invalid response (${xhr.status})`));
-        return;
-      }
-      if (xhr.status >= 200 && xhr.status < 300) resolve(body);
-      else reject(new Error(body.error?.message ?? `upload failed (${xhr.status})`));
-    };
-    xhr.send(form);
-  });
-}
-
-function uploadPaths(kind: UploadResult["kind"], files: File[]) {
-  if (kind !== "payload-folder") return files.map((file) => file.name);
-  const values = files.map((file) => file.webkitRelativePath || file.name);
-  const firstRoot = values[0]?.split("/")[0];
-  return values.map((value) => value.startsWith(`${firstRoot}/`) ? value.slice((firstRoot?.length ?? -1) + 1) : value);
-}

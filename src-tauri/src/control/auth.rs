@@ -1,4 +1,7 @@
-use super::db::{AccessGrant, ControlDb, DbResult, Principal, PrincipalRole};
+use super::{
+    access::normalize_email,
+    db::{AccessGrant, ControlDb, DbResult, Principal, PrincipalRole},
+};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -33,30 +36,59 @@ impl AuthService {
         self.secure_cookie
     }
 
-    pub fn bootstrap_admin(&self, username: &str, password: &str) -> DbResult<bool> {
+    pub fn bootstrap_admin(
+        &self,
+        email: &str,
+        display_name: &str,
+        password: &str,
+    ) -> DbResult<bool> {
         if self.db.has_admin()? {
             return Ok(false);
         }
-        validate_username(username)?;
+        let email =
+            normalize_email(email).ok_or_else(|| "administrator email is invalid".to_string())?;
+        let display_name = validate_display_name(display_name)?;
         validate_password(password)?;
         self.db.insert_admin(
             &Uuid::new_v4().to_string(),
-            username,
+            &email,
+            &display_name,
             &hash_password(password)?,
+            true,
         )?;
         Ok(true)
     }
 
-    pub fn login_admin(&self, username: &str, password: &str) -> DbResult<RawSession> {
-        let Some((id, hash)) = self.db.admin_hash(username)? else {
+    pub fn login_admin(
+        &self,
+        email: &str,
+        password: &str,
+        identity_email: Option<&str>,
+        identity_subject: Option<&str>,
+    ) -> DbResult<RawSession> {
+        let email =
+            normalize_email(email).ok_or_else(|| "invalid email or password".to_string())?;
+        if identity_email.is_some_and(|verified| !verified.eq_ignore_ascii_case(&email)) {
             verify_dummy(password);
-            return Err("invalid username or password".into());
+            return Err("Cloudflare identity does not match this administrator".into());
+        }
+        let Some((id, hash, _must_change)) = self.db.admin_hash(&email)? else {
+            verify_dummy(password);
+            return Err("invalid email or password".into());
         };
         if !verify_password(password, &hash) {
-            return Err("invalid username or password".into());
+            return Err("invalid email or password".into());
         }
         self.db.touch_admin_login(&id)?;
-        self.create_session(PrincipalRole::Admin, &id, None, 12 * 60 * 60)
+        self.create_session(
+            PrincipalRole::Admin,
+            &id,
+            None,
+            30 * 24 * 60 * 60,
+            Some(&email),
+            identity_subject,
+            false,
+        )
     }
 
     pub fn login_fellow(
@@ -64,14 +96,28 @@ impl AuthService {
         public_id: &str,
         username: &str,
         password: &str,
+        verified_email: &str,
+        identity_subject: Option<&str>,
     ) -> DbResult<RawSession> {
         let Some(record) = self.db.access_grant_by_public_id(public_id)? else {
             verify_dummy(password);
             return Err("invalid workspace credentials".into());
         };
         let now = Utc::now().timestamp();
+        let verified_email = normalize_email(verified_email)
+            .ok_or_else(|| "Cloudflare identity email is invalid".to_string())?;
+        let support_admin = self
+            .db
+            .admin_by_email(&verified_email)?
+            .filter(|admin| admin.active);
+        let admin_override = support_admin.is_some();
         if !record.grant.enabled
             || record.grant.username != username
+            || (!admin_override
+                && !record
+                    .grant
+                    .assigned_email
+                    .eq_ignore_ascii_case(&verified_email))
             || record
                 .grant
                 .expires_at
@@ -83,13 +129,20 @@ impl AuthService {
         let lifetime = record
             .grant
             .expires_at
-            .map(|expires| (expires - now).clamp(60, 12 * 60 * 60))
-            .unwrap_or(12 * 60 * 60);
+            .map(|expires| (expires - now).clamp(60, 30 * 24 * 60 * 60))
+            .unwrap_or(30 * 24 * 60 * 60);
+        let principal_id = support_admin
+            .as_ref()
+            .map(|admin| admin.id.as_str())
+            .unwrap_or(&record.grant.instance_id);
         self.create_session(
             PrincipalRole::Fellow,
-            &record.grant.instance_id,
+            principal_id,
             Some(record.grant.instance_id.clone()),
             lifetime,
+            Some(&verified_email),
+            identity_subject,
+            admin_override,
         )
     }
 
@@ -111,6 +164,9 @@ impl AuthService {
         principal_id: &str,
         instance_id: Option<String>,
         lifetime_seconds: i64,
+        identity_email: Option<&str>,
+        identity_subject: Option<&str>,
+        admin_override: bool,
     ) -> DbResult<RawSession> {
         let token = random_url_token(32);
         let csrf = random_url_token(24);
@@ -121,6 +177,9 @@ impl AuthService {
             instance_id,
             csrf_hash: sha256_text(&csrf),
             expires_at: Utc::now().timestamp() + lifetime_seconds,
+            identity_email: identity_email.map(str::to_string),
+            identity_subject: identity_subject.map(str::to_string),
+            admin_override,
         };
         self.db.insert_session(&principal, &sha256_text(&token))?;
         Ok(RawSession {
@@ -135,6 +194,7 @@ pub fn new_access_grant(
     instance_id: &str,
     credential_revision: &str,
     username: Option<String>,
+    assigned_email: String,
     expires_at: Option<i64>,
 ) -> DbResult<(AccessGrant, String, String)> {
     if expires_at.is_some_and(|value| value <= Utc::now().timestamp()) {
@@ -142,6 +202,8 @@ pub fn new_access_grant(
     }
     let username = username.unwrap_or_else(|| "fellow".into());
     validate_username(&username)?;
+    let assigned_email = normalize_email(&assigned_email)
+        .ok_or_else(|| "assigned fellow email is invalid".to_string())?;
     let password = generated_password();
     let now = Utc::now().to_rfc3339();
     let grant = AccessGrant {
@@ -149,6 +211,7 @@ pub fn new_access_grant(
         instance_id: instance_id.to_string(),
         public_id: random_url_token(12),
         username,
+        assigned_email,
         enabled: true,
         expires_at,
         credential_revision: credential_revision.to_string(),
@@ -213,7 +276,7 @@ pub fn random_url_token(bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(data)
 }
 
-fn generated_password() -> String {
+pub fn generated_password() -> String {
     format!(
         "{}-{}-{}-{}",
         random_url_token(6),
@@ -221,6 +284,18 @@ fn generated_password() -> String {
         random_url_token(6),
         random_url_token(6)
     )
+}
+
+pub fn verify_password_hash(password: &str, encoded: &str) -> bool {
+    verify_password(password, encoded)
+}
+
+fn validate_display_name(value: &str) -> DbResult<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 80 || value.chars().any(char::is_control) {
+        return Err("administrator display name must contain 1-80 printable characters".into());
+    }
+    Ok(value.to_string())
 }
 
 pub fn sha256_text(value: &str) -> String {
@@ -241,8 +316,10 @@ mod tests {
 
     #[test]
     fn generated_grants_have_separate_random_secrets() {
-        let (left, left_password, _) = new_access_grant("vm", "rev", None, None).unwrap();
-        let (right, right_password, _) = new_access_grant("vm2", "rev2", None, None).unwrap();
+        let (left, left_password, _) =
+            new_access_grant("vm", "rev", None, "fellow@example.com".into(), None).unwrap();
+        let (right, right_password, _) =
+            new_access_grant("vm2", "rev2", None, "other@example.com".into(), None).unwrap();
         assert_ne!(left.public_id, right.public_id);
         assert_ne!(left_password, right_password);
     }
@@ -251,12 +328,62 @@ mod tests {
     fn fellow_identity_is_stable_for_the_assigned_vm() {
         let directory = tempfile::tempdir().unwrap();
         let db = ControlDb::open(directory.path()).unwrap();
-        let (grant, password, hash) = new_access_grant("vm-1", "revision-1", None, None).unwrap();
+        let (grant, password, hash) = new_access_grant(
+            "vm-1",
+            "revision-1",
+            None,
+            "fellow@example.com".into(),
+            None,
+        )
+        .unwrap();
         db.insert_access_grant(&grant, &hash).unwrap();
         let session = AuthService::new(db, false)
-            .login_fellow(&grant.public_id, &grant.username, &password)
+            .login_fellow(
+                &grant.public_id,
+                &grant.username,
+                &password,
+                "fellow@example.com",
+                Some("subject-1"),
+            )
             .unwrap();
         assert_eq!(session.principal.principal_id, "vm-1");
+        assert_eq!(session.principal.instance_id.as_deref(), Some("vm-1"));
+    }
+
+    #[test]
+    fn administrator_support_override_preserves_the_admin_actor_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = ControlDb::open(directory.path()).unwrap();
+        let auth = AuthService::new(db.clone(), false);
+        auth.bootstrap_admin(
+            "support@example.com",
+            "Support administrator",
+            "temporary-admin-password",
+        )
+        .unwrap();
+        let admin = db.admin_by_email("support@example.com").unwrap().unwrap();
+        let (grant, password, hash) = new_access_grant(
+            "vm-1",
+            "revision-1",
+            None,
+            "fellow@example.com".into(),
+            None,
+        )
+        .unwrap();
+        db.insert_access_grant(&grant, &hash).unwrap();
+
+        let session = auth
+            .login_fellow(
+                &grant.public_id,
+                &grant.username,
+                &password,
+                "support@example.com",
+                Some("support-subject"),
+            )
+            .unwrap();
+
+        assert!(session.principal.admin_override);
+        assert_eq!(session.principal.principal_id, admin.id);
         assert_eq!(session.principal.instance_id.as_deref(), Some("vm-1"));
     }
 }

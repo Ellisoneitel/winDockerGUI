@@ -1,35 +1,56 @@
-name: windocker-control
+name: windocker-v21-server-demo
 
 services:
   controller:
     build:
       context: ..
       dockerfile: deploy/controller.Dockerfile
-    image: windocker/controller:local
-    container_name: windocker-controller
+    image: windocker/v21-server-demo-controller:local
+    container_name: windocker-v21-demo-controller
     restart: unless-stopped
     environment:
+      HOME: /tmp
+      DOCKER_HOST: tcp://controller-socket-proxy:2375
       WINDOCKER_LISTEN: 0.0.0.0:3000
-      WINDOCKER_DATA_ROOT: ${WINDOCKER_DATA_ROOT:?set WINDOCKER_DATA_ROOT}
-      WINDOCKER_INSTANCES_ROOT: ${WINDOCKER_DATA_ROOT:?set WINDOCKER_DATA_ROOT}/instances
-      WINDOCKER_PUBLIC_BASE: https://${WINDOCKER_HOSTNAME:?set WINDOCKER_HOSTNAME}
+      WINDOCKER_DATA_ROOT: ${WINDOCKER_DATA_ROOT:-/var/lib/windocker-v21-demo}
+      WINDOCKER_INSTANCES_ROOT: ${WINDOCKER_DATA_ROOT:-/var/lib/windocker-v21-demo}/instances
+      WINDOCKER_MEDIA_ROOT: ${WINDOCKER_MEDIA_ROOT:-/srv/windocker-v21-demo/media}
+      WINDOCKER_ADMIN_PUBLIC_BASE: https://${WINDOCKER_ADMIN_HOST:-admin-vms.ellisoneitel.com}
+      WINDOCKER_FELLOW_PUBLIC_BASE: https://${WINDOCKER_FELLOW_HOST:-vms.ellisoneitel.com}
+      WINDOCKER_ADMIN_HOST: ${WINDOCKER_ADMIN_HOST:-admin-vms.ellisoneitel.com}
+      WINDOCKER_FELLOW_HOST: ${WINDOCKER_FELLOW_HOST:-vms.ellisoneitel.com}
+      WINDOCKER_LOCAL_ADMIN_HOST: ${WINDOCKER_LOCAL_ADMIN_HOST:-10.0.0.148}
+      WINDOCKER_CLOUDFLARE_REQUIRED: "true"
+      WINDOCKER_CF_TEAM_DOMAIN: ${WINDOCKER_CF_TEAM_DOMAIN:-https://ellisoneitel.cloudflareaccess.com}
+      WINDOCKER_CF_ADMIN_AUD: ${WINDOCKER_CF_ADMIN_AUD:?set the admin Access application audience tag}
+      WINDOCKER_CF_FELLOW_AUD: ${WINDOCKER_CF_FELLOW_AUD:?set the fellow Access application audience tag}
+      WINDOCKER_TRUSTED_PROXY_CIDRS: 172.30.21.0/24
+      WINDOCKER_LAN_CIDRS: ${WINDOCKER_LAN_CIDRS:-10.0.0.0/24,127.0.0.1/32}
       WINDOCKER_SECURE_COOKIE: "true"
       WINDOCKER_REQUIRE_NETWORK_GUARD: "true"
+      WINDOCKER_STREAM_NETWORK: windocker-v21-demo-stream
+      WINDOCKER_NETWORK_GUARD_CONTAINER: windocker-v21-demo-network-guard
+      WINDOCKER_BRIDGE_PREFIX: w21
+      WINDOCKER_RUNTIME_PREFIX: windocker-v21-demo
       WINDOCKER_MASTER_KEY: ${WINDOCKER_MASTER_KEY:?set WINDOCKER_MASTER_KEY}
-      WINDOCKER_BOOTSTRAP_USERNAME: ${WINDOCKER_BOOTSTRAP_USERNAME:-}
+      WINDOCKER_BOOTSTRAP_EMAIL: ${WINDOCKER_BOOTSTRAP_EMAIL:-}
+      WINDOCKER_BOOTSTRAP_DISPLAY_NAME: ${WINDOCKER_BOOTSTRAP_DISPLAY_NAME:-Bootstrap administrator}
       WINDOCKER_BOOTSTRAP_PASSWORD: ${WINDOCKER_BOOTSTRAP_PASSWORD:-}
       GUACAMOLE_JSON_SECRET: ${GUACAMOLE_JSON_SECRET:?set GUACAMOLE_JSON_SECRET}
       GUACAMOLE_INTERNAL_URL: http://guacamole:8080/guacamole
-      GUACAMOLE_PUBLIC_URL: https://${WINDOCKER_HOSTNAME:?set WINDOCKER_HOSTNAME}/guacamole
+      GUACAMOLE_ADMIN_PUBLIC_URL: https://${WINDOCKER_ADMIN_HOST:-admin-vms.ellisoneitel.com}/guacamole
+      GUACAMOLE_FELLOW_PUBLIC_URL: https://${WINDOCKER_FELLOW_HOST:-vms.ellisoneitel.com}/guacamole
+      GUACAMOLE_LOCAL_PUBLIC_URL: https://${WINDOCKER_LOCAL_ADMIN_HOST:-10.0.0.148}:8443/guacamole
       RUST_LOG: ${RUST_LOG:-windocker_gui_lib=info,tower_http=info}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
-      # This must be the identical absolute path inside and outside the controller.
-      - ${WINDOCKER_DATA_ROOT:?set WINDOCKER_DATA_ROOT}:${WINDOCKER_DATA_ROOT:?set WINDOCKER_DATA_ROOT}
+      - ${WINDOCKER_DATA_ROOT:-/var/lib/windocker-v21-demo}:${WINDOCKER_DATA_ROOT:-/var/lib/windocker-v21-demo}
+      - ${WINDOCKER_MEDIA_ROOT:-/srv/windocker-v21-demo/media}:${WINDOCKER_MEDIA_ROOT:-/srv/windocker-v21-demo/media}:ro
     devices:
       - /dev/kvm:/dev/kvm
     networks:
       - control
+      - controller-socket
+      - identity-egress
     security_opt:
       - no-new-privileges:true
     read_only: true
@@ -37,25 +58,35 @@ services:
       - /tmp:size=256m,mode=1777
     labels:
       traefik.enable: "true"
-      traefik.docker.network: windocker-control
-      traefik.http.routers.windocker.rule: Host(`${WINDOCKER_HOSTNAME:?set WINDOCKER_HOSTNAME}`)
-      traefik.http.routers.windocker.entrypoints: websecure
-      traefik.http.routers.windocker.tls: "true"
-      traefik.http.services.windocker.loadbalancer.server.port: "3000"
+      traefik.docker.network: windocker-v21-demo-control
+      traefik.http.routers.v21-admin-app.rule: Host(`${WINDOCKER_ADMIN_HOST:-admin-vms.ellisoneitel.com}`)
+      traefik.http.routers.v21-admin-app.entrypoints: tunnel
+      traefik.http.routers.v21-admin-app.service: v21-controller
+      traefik.http.routers.v21-fellow-app.rule: Host(`${WINDOCKER_FELLOW_HOST:-vms.ellisoneitel.com}`)
+      traefik.http.routers.v21-fellow-app.entrypoints: tunnel
+      traefik.http.routers.v21-fellow-app.service: v21-controller
+      traefik.http.routers.v21-local-app.rule: Host(`${WINDOCKER_LOCAL_ADMIN_HOST:-10.0.0.148}`)
+      traefik.http.routers.v21-local-app.entrypoints: local
+      traefik.http.routers.v21-local-app.tls: "true"
+      traefik.http.routers.v21-local-app.service: v21-controller
+      traefik.http.services.v21-controller.loadbalancer.server.port: "3000"
     healthcheck:
-      test: ["CMD-SHELL", "docker version >/dev/null && curl --fail --silent http://127.0.0.1:3000/api/v1/healthz | grep -q '\"status\":\"ready\"'"]
+      test: ["CMD-SHELL", "docker version >/dev/null && curl --fail --silent -H 'Host: ${WINDOCKER_LOCAL_ADMIN_HOST:-10.0.0.148}' http://127.0.0.1:3000/api/v1/healthz | grep -q '\"status\":\"ok\"'"]
       interval: 30s
-      timeout: 5s
+      timeout: 8s
       retries: 3
+      start_period: 20s
     depends_on:
       guacamole:
         condition: service_started
       network-guard:
         condition: service_healthy
+      controller-socket-proxy:
+        condition: service_started
 
   guacamole:
     image: guacamole/guacamole:1.6.0@sha256:f344085e618bb05e22b964b0208dbd06d3468275bac70206f93805245e067b40
-    container_name: windocker-guacamole
+    container_name: windocker-v21-demo-guacamole
     restart: unless-stopped
     environment:
       GUACD_HOSTNAME: guacd
@@ -71,19 +102,28 @@ services:
       - no-new-privileges:true
     labels:
       traefik.enable: "true"
-      traefik.docker.network: windocker-control
-      traefik.http.routers.guacamole.rule: Host(`${WINDOCKER_HOSTNAME:?set WINDOCKER_HOSTNAME}`) && PathPrefix(`/guacamole`)
-      traefik.http.routers.guacamole.entrypoints: websecure
-      traefik.http.routers.guacamole.tls: "true"
-      traefik.http.routers.guacamole.priority: "100"
-      traefik.http.services.guacamole.loadbalancer.server.port: "8080"
+      traefik.docker.network: windocker-v21-demo-control
+      traefik.http.routers.v21-admin-guac.rule: Host(`${WINDOCKER_ADMIN_HOST:-admin-vms.ellisoneitel.com}`) && PathPrefix(`/guacamole`)
+      traefik.http.routers.v21-admin-guac.entrypoints: tunnel
+      traefik.http.routers.v21-admin-guac.priority: "100"
+      traefik.http.routers.v21-admin-guac.service: v21-guacamole
+      traefik.http.routers.v21-fellow-guac.rule: Host(`${WINDOCKER_FELLOW_HOST:-vms.ellisoneitel.com}`) && PathPrefix(`/guacamole`)
+      traefik.http.routers.v21-fellow-guac.entrypoints: tunnel
+      traefik.http.routers.v21-fellow-guac.priority: "100"
+      traefik.http.routers.v21-fellow-guac.service: v21-guacamole
+      traefik.http.routers.v21-local-guac.rule: Host(`${WINDOCKER_LOCAL_ADMIN_HOST:-10.0.0.148}`) && PathPrefix(`/guacamole`)
+      traefik.http.routers.v21-local-guac.entrypoints: local
+      traefik.http.routers.v21-local-guac.priority: "100"
+      traefik.http.routers.v21-local-guac.tls: "true"
+      traefik.http.routers.v21-local-guac.service: v21-guacamole
+      traefik.http.services.v21-guacamole.loadbalancer.server.port: "8080"
     depends_on:
       guacd:
         condition: service_started
 
   guacd:
     image: guacamole/guacd:1.6.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f
-    container_name: windocker-guacd
+    container_name: windocker-v21-demo-guacd
     restart: unless-stopped
     environment:
       LOG_LEVEL: info
@@ -100,8 +140,8 @@ services:
   network-guard:
     build:
       context: network-guard
-    image: windocker/network-guard:local
-    container_name: windocker-network-guard
+    image: windocker/v21-server-demo-network-guard:local
+    container_name: windocker-v21-demo-network-guard
     restart: unless-stopped
     network_mode: host
     cap_drop:
@@ -116,15 +156,46 @@ services:
       - /tmp:size=8m
     environment:
       GUARD_INTERVAL_SECONDS: "3"
+      GUARD_INTERFACE_PATTERN: w21+
+      GUARD_INTERFACE_GLOB: w21*
+      GUARD_CHAIN_PREFIX: WD21DEMO
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck"]
       interval: 10s
       timeout: 3s
       retries: 3
 
-  socket-proxy:
+  controller-socket-proxy:
     image: ghcr.io/tecnativa/docker-socket-proxy:v0.4.2@sha256:1f3a6f303320723d199d2316a3e82b2e2685d86c275d5e3deeaf182573b47476
-    container_name: windocker-socket-proxy
+    container_name: windocker-v21-demo-controller-socket
+    restart: unless-stopped
+    environment:
+      CONTAINERS: "1"
+      IMAGES: "1"
+      NETWORKS: "1"
+      VOLUMES: "1"
+      INFO: "1"
+      EVENTS: "1"
+      PING: "1"
+      VERSION: "1"
+      POST: "1"
+      DELETE: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - controller-socket
+    read_only: true
+    tmpfs:
+      - /run:size=16m
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  ingress-socket-proxy:
+    image: ghcr.io/tecnativa/docker-socket-proxy:v0.4.2@sha256:1f3a6f303320723d199d2316a3e82b2e2685d86c275d5e3deeaf182573b47476
+    container_name: windocker-v21-demo-ingress-socket
     restart: unless-stopped
     environment:
       CONTAINERS: "1"
@@ -137,56 +208,103 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
-      - socket
+      - ingress-socket
     read_only: true
     tmpfs:
       - /run:size=16m
       - /tmp:size=16m
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
 
   ingress:
     image: traefik:v3.5@sha256:16acb89c6db341182970d6fdafece31303b0a380a8ed7aa51682e225229bf1d2
-    container_name: windocker-ingress
+    container_name: windocker-v21-demo-ingress
     restart: unless-stopped
     command:
       - --api.dashboard=false
-      - --entrypoints.websecure.address=:443
+      - --entrypoints.tunnel.address=:8080
+      - --entrypoints.local.address=:8443
       - --providers.docker=true
-      - --providers.docker.endpoint=tcp://socket-proxy:2375
+      - --providers.docker.endpoint=tcp://ingress-socket-proxy:2375
       - --providers.docker.exposedbydefault=false
       - --providers.file.filename=/etc/traefik/dynamic/tls.yaml
       - --providers.file.watch=true
       - --accesslog=true
       - --log.level=INFO
     ports:
-      - ${WINDOCKER_BIND_ADDRESS:-0.0.0.0}:443:443
+      - ${WINDOCKER_LOCAL_ADMIN_HOST:-10.0.0.148}:8443:8443
     volumes:
       - ./dynamic:/etc/traefik/dynamic:ro
       - ./certs:/etc/traefik/certs:ro
     networks:
       - control
-      - socket
+      - ingress-socket
+      - edge
     read_only: true
     tmpfs:
       - /tmp:size=32m
     cap_drop:
       - ALL
-    cap_add:
-      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
     depends_on:
-      socket-proxy:
+      ingress-socket-proxy:
+        condition: service_started
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest@sha256:4f6655284ab3d252b7f28fedb19fe6c8fc82ee5b1295c20ac74d475e5398a52d
+    container_name: windocker-v21-demo-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN}
+    networks:
+      - edge
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m
+    depends_on:
+      ingress:
         condition: service_started
 
 networks:
   control:
-    name: windocker-control
+    name: windocker-v21-demo-control
     internal: true
+    ipam:
+      config:
+        - subnet: 172.30.21.0/24
   stream:
-    name: windocker-stream
+    name: windocker-v21-demo-stream
     internal: true
-  socket:
-    name: windocker-socket
+    ipam:
+      config:
+        - subnet: 172.30.22.0/24
+  controller-socket:
+    name: windocker-v21-demo-controller-socket
     internal: true
+    ipam:
+      config:
+        - subnet: 172.30.23.0/24
+  ingress-socket:
+    name: windocker-v21-demo-ingress-socket
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.24.0/24
+  edge:
+    name: windocker-v21-demo-edge
+    ipam:
+      config:
+        - subnet: 172.30.25.0/24
+  identity-egress:
+    name: windocker-v21-demo-identity-egress
+    ipam:
+      config:
+        - subnet: 172.30.26.0/24

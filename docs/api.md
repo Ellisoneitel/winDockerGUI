@@ -1,78 +1,273 @@
 # HTTP API
 
-The browser API is versioned under `/api/v1`. JSON uses camelCase. Errors have one stable envelope:
+The browser API is versioned under `/api/v1`. JSON request/response fields use camelCase. The API is same-origin only and is divided by hostname:
+
+- administrator routes are available on `admin-vms.ellisoneitel.com` and the LAN administrator fallback;
+- tester routes are available on `vms.ellisoneitel.com`;
+- a route requested on the wrong surface returns Not found rather than crossing roles.
+
+There is no browser media-upload or tester file-delivery endpoint.
+
+## Outer request identity
+
+Public requests require a valid `Cf-Access-Jwt-Assertion`. The controller verifies the Cloudflare signature, key ID, issuer, expiry, email, and the audience tag for the current hostname. It does not accept an unverified email header.
+
+The LAN fallback accepts only configured LAN source CIDRs and exposes only the administrator surface. It does not accept tester login/workspace routes.
+
+## Application sessions and CSRF
+
+Successful login sets:
+
+- `windocker_session`: random HttpOnly application session token;
+- `windocker_csrf`: readable same-site token.
+
+Every authenticated non-safe request must send:
+
+```http
+X-WinDocker-CSRF: <windocker_csrf cookie value>
+```
+
+Public Access identity remains bound to the application session. If the JWT email/subject differs from the session, the request is rejected. Every API response includes `Cache-Control: no-store`.
+
+Errors use a stable envelope:
 
 ```json
 {
   "error": {
     "code": "conflict",
-    "message": "start the VM before opening the desktop"
+    "message": "stop the VM after validating Windows before finalizing it"
   }
 }
 ```
 
-Authentication uses same-origin cookies. Every non-safe authenticated request must send the current `X-WinDocker-CSRF` value returned by login/session bootstrap.
+Common codes are `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `too_many_requests`, and `internal`.
 
-All API responses carry `Cache-Control: no-store`.
+## Public/setup routes
 
-## System
+| Method | Route | Surface | Purpose |
+|---|---|---|---|
+| `GET` | `/healthz` | Either/local | Minimal `{"status":"ok"}` without infrastructure detail |
+| `GET` | `/setup` | Administrator | Whether a bootstrap administrator exists and this is the server-demo surface |
 
-| Method | Route | Purpose |
-|---|---|---|
-| `GET` | `/healthz` | Database, Docker, KVM, stream-network, and firewall-guard readiness |
-| `GET` | `/setup` | Whether the bootstrap administrator exists and private-preview mode is active |
+Detailed health is administrator-authenticated because Docker/KVM/network/media details should not be public.
 
 ## Authentication
 
+| Method | Route | Surface | Purpose |
+|---|---|---|---|
+| `POST` | `/auth/admin/login` | Administrator/local | Verified Access email plus local administrator email/password |
+| `POST` | `/auth/admin/change-password` | Administrator/local | Change current password; only mutation allowed while first-change is required |
+| `POST` | `/auth/fellow/login` | Tester | Public workspace ID plus workspace username/password and verified assigned email |
+| `GET` | `/auth/session` | Matching | Resume session and obtain role, verified email, override flag, CSRF, expiry, and first-change state |
+| `POST` | `/auth/logout` | Matching | Revoke session and expire both cookies |
+
+Administrator login body:
+
+```json
+{"email":"admin@example.com","password":"..."}
+```
+
+Tester login body:
+
+```json
+{"publicId":"workspace-public-id","username":"tester","password":"..."}
+```
+
+The public ID normally comes from `/v/<public-id>`; it is not a credential by itself.
+
+## Administrator: fleet and readiness
+
 | Method | Route | Purpose |
 |---|---|---|
-| `POST` | `/auth/admin/login` | Administrator login |
-| `POST` | `/auth/fellow/login` | Public workspace ID plus fellow username/password |
-| `GET` | `/auth/session` | Resume a browser session and retrieve CSRF state |
-| `POST` | `/auth/logout` | Delete the current session |
+| `GET` | `/admin/instances` | Fleet envelopes containing instance, policy, readiness, presence, auto-stop, assignment, undo, and active job |
+| `POST` | `/admin/instances` | Enqueue instance creation from two media catalog IDs |
+| `GET` | `/admin/instances/:id` | Full instance envelope |
+| `PATCH` | `/admin/instances/:id` | Update supported instance settings; dispatcher ports remain private |
+| `DELETE` | `/admin/instances/:id` | Enqueue deletion; VM must be stopped |
+| `POST` | `/admin/instances/:id/lifecycle/:action` | Enqueue `start`, `stop`, or `restart` |
+| `POST` | `/admin/instances/:id/finalize` | Confirm guest checks, create protected baseline, detach media, mark Ready, leave stopped |
+| `POST` | `/admin/instances/:id/credentials/reveal` | Reauthenticate and reveal the local Windows credential |
+| `GET` | `/admin/health` | Detailed database, Docker, KVM, guard, and media status |
 
-## Administrator
+Create body:
+
+```json
+{
+  "name": "Windows 11 test",
+  "description": "Optional note",
+  "isoMediaId": "sha256-derived-catalog-id",
+  "packageMediaId": "sha256-derived-catalog-id",
+  "diskGb": 64,
+  "ramGb": 8,
+  "cpuCores": 4
+}
+```
+
+The server fixes Windows 11 Pro defaults, account name `winDocker`, central ISO reference, one copied `.msix`, local-only dispatcher networking, and generated Windows password. A create request cannot supply arbitrary host paths or browser content.
+
+Readiness states are `draft`, `installing`, `preparing`, `ready`, `assigned`, and `needs-attention`. The readiness object includes `packageStaged`, `rdpVerified`, `mediaDetached`, `baselineSnapshotId`, finalization time, and any assignment override metadata.
+
+Finalize body:
+
+```json
+{
+  "acknowledgeActiveSession": false,
+  "confirmWindows11Pro": true,
+  "confirmPacificTime": true,
+  "confirmPackagePresent": true
+}
+```
+
+All three confirmations are required because the agentless Linux controller cannot safely inspect those guest settings.
+
+Credential reveal body:
+
+```json
+{"currentPassword":"current administrator application password"}
+```
+
+The response is no-store and marked `shownOnce`; the reveal is audited.
+
+## Administrator: media
 
 | Method | Route | Purpose |
 |---|---|---|
-| `GET/POST` | `/admin/instances` | List or enqueue creation |
-| `GET/PATCH/DELETE` | `/admin/instances/:id` | Read, update, or enqueue deletion |
-| `POST` | `/admin/instances/:id/lifecycle/:action` | Enqueue Start, Stop, or Restart |
-| `GET/PUT` | `/admin/instances/:id/policy` | Fellow controls, snapshot quotas, and optional power-down limit |
-| `GET/POST/DELETE` | `/admin/instances/:id/access` | Read, rotate, or revoke assignment |
-| `GET/POST` | `/admin/instances/:id/snapshots` | List or enqueue snapshot |
-| `PATCH/DELETE` | `/admin/instances/:id/snapshots/:snapshotId` | Metadata/publish policy or delete |
+| `GET` | `/admin/media` | Read the current media index |
+| `POST` | `/admin/media` | Rescan the configured read-only host directory |
+
+Items have an opaque deterministic catalog ID, kind (`iso` or `package`), original filename, relative server path, bytes, SHA-256, modification time, and filename-derived version label. The controller accepts selection by ID only after re-resolving, checking metadata, and hashing the selected file again.
+
+`POST /admin/media` has no body and does not upload, rename, or delete anything.
+
+## Administrator: policy and assignment
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET/PUT` | `/admin/instances/:id/policy` | Read/change tester capabilities, quota, clipboard, and auto-stop |
+| `GET` | `/admin/instances/:id/access` | Read the current assignment without its password |
+| `POST` | `/admin/instances/:id/access` | Create/rotate assignment and revoke prior tester sessions |
+| `DELETE` | `/admin/instances/:id/access` | Revoke assignment and return Assigned readiness to Ready |
+
+Policy body:
+
+```json
+{
+  "fellowSnapshotQuota": 3,
+  "maxSnapshotBytes": null,
+  "fellowCanStart": true,
+  "fellowCanStop": true,
+  "fellowCanRestart": true,
+  "fellowCanSnapshot": true,
+  "clipboardAllowed": true,
+  "clipboardDefault": false,
+  "autoStopMinutes": null
+}
+```
+
+`autoStopMinutes=null` means Never. A non-null value must be 1–10,080. Clipboard default is forced false when clipboard is disallowed.
+
+Assignment body:
+
+```json
+{
+  "username": "optional workspace username",
+  "assignedEmail": "tester@example.com",
+  "expiresAt": null,
+  "overrideReason": null
+}
+```
+
+`expiresAt=null` is unlimited. `overrideReason` is required when assigning outside Ready/Assigned and is audited. An override preserves the VM's real preparation state; successful later finalization changes it to Assigned if the grant remains active. The success response shows the generated password once and includes the stable URL for the newly rotated public ID.
+
+## Administrator: snapshots
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/admin/instances/:id/snapshots` | List all instance snapshots and ownership policy |
+| `POST` | `/admin/instances/:id/snapshots` | Enqueue save, optionally protected/published |
+| `PATCH` | `/admin/instances/:id/snapshots/:snapshotId` | Rename/note and change protection/publication where allowed |
+| `DELETE` | `/admin/instances/:id/snapshots/:snapshotId` | Delete an allowed snapshot |
 | `POST` | `/admin/instances/:id/snapshots/:snapshotId/restore` | Enqueue restore |
 | `POST` | `/admin/instances/:id/undo-restore` | Enqueue transactional undo |
-| `POST` | `/admin/instances/:id/desktop?protocol=rdp|vnc` | Exchange for a short-lived desktop URL |
-| `POST` | `/admin/media` | Streaming multipart media ingestion |
-| `GET` | `/admin/audit` | Read recent audit events |
 
-Media multipart data contains a JSON `manifest` field before repeated `files` fields. Manifest kinds are `iso`, `payload-file`, or `payload-folder`. Paths must be unique safe relative paths. The server streams chunks to a partial directory, enforces count/byte limits, and atomically finalizes only a complete upload.
+Snapshot creation body:
 
-## Fellow
+```json
+{
+  "name": "Before feature test",
+  "note": "support context",
+  "restartAfter": true,
+  "protected": false,
+  "fellowVisible": false,
+  "acknowledgeActiveSession": false
+}
+```
+
+The readiness baseline cannot be unprotected or deleted. Restore and undo remain stopped after success.
+
+## Administrator: presence and desktop
 
 | Method | Route | Purpose |
 |---|---|---|
-| `GET` | `/fellow/workspace` | Assigned VM, policy, power-down deadline, visible snapshots, undo, active job |
-| `POST` | `/fellow/lifecycle/:action` | Allowed Start, Stop, or Restart |
-| `POST` | `/fellow/snapshots` | Enqueue a personal snapshot |
-| `PATCH/DELETE` | `/fellow/snapshots/:snapshotId` | Rename/note or delete an owned snapshot |
+| `GET` | `/admin/instances/:id/presence` | Active 45-second presence records |
+| `POST` | `/admin/instances/:id/presence` | Administrator workspace/desktop heartbeat |
+| `POST` | `/admin/instances/:id/desktop?protocol=rdp\|vnc&clipboard=true\|false` | Short-lived Guacamole URL |
+
+Heartbeat body:
+
+```json
+{"desktopConnected":false}
+```
+
+When tester presence is active, disruptive administrator routes require `acknowledgeActiveSession=true`. Lifecycle/delete/restore/undo routes receive it as a query value. Snapshot create and Finalize receive it in the JSON body.
+
+Administrator RDP honors its requested clipboard value; tester RDP additionally enforces the per-VM administrator policy. VNC is administrator-only. Successful administrator RDP URL generation records the readiness RDP check.
+
+## Administrator accounts and audit
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/admin/admins` | List local administrator accounts |
+| `POST` | `/admin/admins` | Create equal administrator and show temporary password once |
+| `PATCH` | `/admin/admins/:id` | Activate/deactivate; cannot deactivate self or final active admin |
+| `POST` | `/admin/admins/:id/reset-password` | Rotate to one-time password, revoke sessions, force change |
+| `GET` | `/admin/audit?instance_id=<id>&limit=<n>` | Recent logical audit events; default 200 |
+
+Creating the local administrator does not modify Cloudflare. Add the exact email to the administrator Access policy separately.
+
+## Tester workspace
+
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/fellow/workspace` | Assigned instance, readiness, allowed policy, auto-stop, visible snapshots, undo, job, presence |
+| `POST` | `/fellow/lifecycle/:action` | Allowed explicit `start`, `stop`, or `restart` |
+| `POST` | `/fellow/snapshots` | Enqueue personal snapshot within policy/quota |
+| `PATCH` | `/fellow/snapshots/:snapshotId` | Rename/note an owned unprotected snapshot |
+| `DELETE` | `/fellow/snapshots/:snapshotId` | Delete an owned unprotected snapshot |
 | `POST` | `/fellow/snapshots/:snapshotId/restore` | Restore owned or published protected snapshot |
-| `POST` | `/fellow/undo-restore` | Undo the latest applicable restore |
-| `POST` | `/fellow/desktop` | Exchange for an RDP browser desktop URL |
+| `POST` | `/fellow/undo-restore` | Undo latest applicable workspace restore |
+| `POST` | `/fellow/desktop?clipboard=true\|false` | Short-lived RDP-only Guacamole URL |
+| `POST` | `/fellow/presence` | Workspace/desktop heartbeat |
 
-There is intentionally no fellow upload route.
+Tester snapshot body uses `name`, optional `note`, and `restartAfter`. A tester cannot set protection/publication. The server returns `reference`, `canEdit`, and `canDelete` per visible snapshot.
 
-## Jobs
+Desktop is available only when the VM is Running. Requested clipboard is ignored/disabled when administrator policy disallows it. There are no upload, download, VNC, credential reveal, assignment, media, hardware, or administrator-account routes on this surface.
 
-Mutating operations that can block return `202 Accepted` and a durable job record.
+## Durable jobs
+
+Potentially blocking mutations return `202 Accepted` with a durable job.
 
 | Method | Route | Purpose |
 |---|---|---|
-| `GET` | `/jobs/:id` | Poll state and progress |
-| `GET` | `/jobs-active` | Recover the caller's active job after reload |
-| `POST` | `/jobs/:id/cancel` | Cooperative cancellation where safe |
-| `PUT` | `/jobs/:id/restart-after` | Change snapshot post-save restart until commit |
+| `GET` | `/jobs/:id` | Poll authorized job state/progress |
+| `GET` | `/jobs-active` | Recover the caller's current active job after page reload |
+| `POST` | `/jobs/:id/cancel` | Cooperative cancellation in safe phases |
+| `PUT` | `/jobs/:id/restart-after` | Change snapshot post-save restart during an allowed phase |
 
-Terminal states are `succeeded`, `failed`, `cancelled`, and `interrupted`. `integrityUncertain=true` means the controller intentionally left the VM stopped for administrator inspection.
+Restart-after body:
+
+```json
+{"restartAfter":true}
+```
+
+Terminal states are `succeeded`, `failed`, `cancelled`, and `interrupted`. `integrityUncertain=true` means the controller deliberately left the VM stopped for administrator inspection. Only the relevant administrator or assigned tester scope can read/mutate a job.

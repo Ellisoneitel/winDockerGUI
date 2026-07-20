@@ -1,21 +1,23 @@
 #!/bin/sh
 set -u
+INTERFACE_PATTERN="${GUARD_INTERFACE_PATTERN:-wd+}"
+CHAIN_PREFIX="${GUARD_CHAIN_PREFIX:-WINDOCKER}"
 
 check_generation() {
   generation="$1"
-  egress="WINDOCKER-EGRESS-$generation"
-  host="WINDOCKER-HOST-$generation"
+  egress="$CHAIN_PREFIX-EGRESS-$generation"
+  host="$CHAIN_PREFIX-HOST-$generation"
 
   iptables -w -C FORWARD -j DOCKER-USER >/dev/null 2>&1 \
     && iptables -w -S "$egress" >/dev/null 2>&1 \
     && iptables -w -S "$host" >/dev/null 2>&1 \
-    && iptables -w -C DOCKER-USER -i 'wd+' -j "$egress" >/dev/null 2>&1 \
-    && iptables -w -C INPUT -i 'wd+' -j "$host" >/dev/null 2>&1 \
+    && iptables -w -C DOCKER-USER -i "$INTERFACE_PATTERN" -j "$egress" >/dev/null 2>&1 \
+    && iptables -w -C INPUT -i "$INTERFACE_PATTERN" -j "$host" >/dev/null 2>&1 \
     && ip6tables -w -C FORWARD -j DOCKER-USER >/dev/null 2>&1 \
     && ip6tables -w -S "$egress" >/dev/null 2>&1 \
     && ip6tables -w -S "$host" >/dev/null 2>&1 \
-    && ip6tables -w -C DOCKER-USER -i 'wd+' -j "$egress" >/dev/null 2>&1 \
-    && ip6tables -w -C INPUT -i 'wd+' -j "$host" >/dev/null 2>&1
+    && ip6tables -w -C DOCKER-USER -i "$INTERFACE_PATTERN" -j "$egress" >/dev/null 2>&1 \
+    && ip6tables -w -C INPUT -i "$INTERFACE_PATTERN" -j "$host" >/dev/null 2>&1
 }
 
 # A check can begin just before the generation pointer changes. Retry that benign

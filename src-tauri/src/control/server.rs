@@ -1,11 +1,16 @@
 use super::{
+    access::{
+        normalize_email, parse_networks, AccessConfig, AccessVerifier, IdentitySource,
+        RequestIdentity, RequestSurface,
+    },
     auth::{self, AuthService, RawSession, SESSION_COOKIE},
     db::{
-        AccessGrant, AuditEvent, ControlDb, InstancePolicy, JobRecord, Principal, PrincipalRole,
-        RestoreRecord, SnapshotRecord,
+        AccessGrant, AdminAccount, AuditEvent, ControlDb, InstancePolicy, InstanceReadiness,
+        JobRecord, PresenceRecord, Principal, PrincipalRole, RestoreRecord, SnapshotRecord,
     },
     guacamole::GuacamoleBroker,
     jobs::{JobActor, JobManager},
+    media::{MediaCatalog, MediaIndex, MediaKind},
     network::{self, NetworkGuardStatus},
     vault::SecretVault,
 };
@@ -19,7 +24,7 @@ use crate::{
 };
 use axum::{
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State},
+    extract::{ConnectInfo, Extension, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -33,11 +38,10 @@ use std::{
     collections::HashMap,
     env,
     net::SocketAddr,
-    path::{Component, Path as FsPath, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{fs as async_fs, io::AsyncWriteExt};
 use tower_http::{
     catch_panic::CatchPanicLayer,
     services::{ServeDir, ServeFile},
@@ -54,11 +58,11 @@ struct ServerState {
     vault: SecretVault,
     jobs: JobManager,
     guacamole: GuacamoleBroker,
+    access: AccessVerifier,
+    media: MediaCatalog,
     instances_root: PathBuf,
-    inbox_root: PathBuf,
-    public_base: String,
+    fellow_public_base: String,
     require_network_guard: bool,
-    upload_limit_bytes: u64,
     login_throttle: LoginThrottle,
 }
 
@@ -78,14 +82,18 @@ struct Config {
     data_root: PathBuf,
     instances_root: PathBuf,
     web_root: PathBuf,
-    public_base: String,
+    admin_public_base: String,
+    fellow_public_base: String,
+    media_root: PathBuf,
     secure_cookie: bool,
     require_network_guard: bool,
-    upload_limit_bytes: u64,
     master_key: String,
     guacamole_secret: String,
     guacamole_internal: String,
-    guacamole_public: String,
+    guacamole_admin_public: String,
+    guacamole_fellow_public: String,
+    guacamole_local_public: String,
+    access: AccessConfig,
 }
 
 #[derive(Debug, Serialize)]
@@ -185,16 +193,19 @@ pub async fn run() -> Result<(), String> {
         .init();
     let config = Config::from_env()?;
     storage::ensure_root(&config.instances_root).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(config.data_root.join("inbox")).map_err(|error| error.to_string())?;
     let db = ControlDb::open(&config.data_root)?;
     let auth = AuthService::new(db.clone(), config.secure_cookie);
     bootstrap_admin(&auth, &db)?;
     let vault = SecretVault::from_base64(db.clone(), &config.master_key)?;
     let guacamole = GuacamoleBroker::new(
         config.guacamole_internal.clone(),
-        config.guacamole_public.clone(),
+        config.guacamole_admin_public.clone(),
+        config.guacamole_fellow_public.clone(),
+        config.guacamole_local_public.clone(),
         &config.guacamole_secret,
     )?;
+    let access = AccessVerifier::new(config.access.clone())?;
+    let media = MediaCatalog::new(config.media_root.clone(), &config.data_root)?;
     let jobs = JobManager::new(
         db.clone(),
         config.instances_root.clone(),
@@ -207,11 +218,11 @@ pub async fn run() -> Result<(), String> {
         vault,
         jobs,
         guacamole,
+        access,
+        media,
         instances_root: config.instances_root.clone(),
-        inbox_root: config.data_root.join("inbox"),
-        public_base: config.public_base.clone(),
+        fellow_public_base: config.fellow_public_base.clone(),
         require_network_guard: config.require_network_guard,
-        upload_limit_bytes: config.upload_limit_bytes,
         login_throttle: LoginThrottle::default(),
     };
     reconcile(&state)?;
@@ -224,6 +235,10 @@ pub async fn run() -> Result<(), String> {
     let app = Router::new()
         .nest("/api/v1", api)
         .fallback_service(static_files)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_identity_gate,
+        ))
         .layer(middleware::from_fn(security_headers))
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
@@ -243,11 +258,11 @@ pub async fn run() -> Result<(), String> {
 }
 
 fn api_router(state: ServerState) -> Router<ServerState> {
-    let media = post(upload_media).layer(DefaultBodyLimit::disable());
     Router::new()
         .route("/healthz", get(health))
         .route("/setup", get(setup_status))
         .route("/auth/admin/login", post(admin_login))
+        .route("/auth/admin/change-password", post(admin_change_password))
         .route("/auth/fellow/login", post(fellow_login))
         .route("/auth/session", get(session))
         .route("/auth/logout", post(logout))
@@ -292,7 +307,26 @@ fn api_router(state: ServerState) -> Router<ServerState> {
             post(admin_undo_restore),
         )
         .route("/admin/instances/:id/desktop", post(admin_desktop))
-        .route("/admin/media", media)
+        .route("/admin/instances/:id/finalize", post(admin_finalize))
+        .route(
+            "/admin/instances/:id/credentials/reveal",
+            post(admin_reveal_credentials),
+        )
+        .route(
+            "/admin/instances/:id/presence",
+            get(admin_presence).post(admin_presence_heartbeat),
+        )
+        .route("/admin/media", get(admin_media).post(admin_rescan_media))
+        .route(
+            "/admin/admins",
+            get(admin_accounts).post(admin_create_account),
+        )
+        .route("/admin/admins/:id", patch(admin_update_account))
+        .route(
+            "/admin/admins/:id/reset-password",
+            post(admin_reset_password),
+        )
+        .route("/admin/health", get(admin_health))
         .route("/admin/audit", get(admin_audit))
         .route("/fellow/workspace", get(fellow_workspace))
         .route("/fellow/lifecycle/:action", post(fellow_lifecycle))
@@ -307,6 +341,7 @@ fn api_router(state: ServerState) -> Router<ServerState> {
         )
         .route("/fellow/undo-restore", post(fellow_undo_restore))
         .route("/fellow/desktop", post(fellow_desktop))
+        .route("/fellow/presence", post(fellow_presence))
         .route("/jobs/:id", get(get_job))
         .route("/jobs-active", get(get_active_job))
         .route("/jobs/:id/cancel", post(cancel_job))
@@ -323,13 +358,19 @@ impl Config {
             .unwrap_or_else(|_| "0.0.0.0:3000".into())
             .parse()
             .map_err(|_| "WINDOCKER_LISTEN must be an IP address and port".to_string())?;
-        let public_base = env::var("WINDOCKER_PUBLIC_BASE")
-            .unwrap_or_else(|_| "https://windocker.local".into())
+        let admin_public_base = env::var("WINDOCKER_ADMIN_PUBLIC_BASE")
+            .unwrap_or_else(|_| "https://admin-vms.ellisoneitel.com".into())
             .trim_end_matches('/')
             .to_string();
-        if !public_base.starts_with("https://") && !env_bool("WINDOCKER_ALLOW_INSECURE_HTTP", false)
+        let fellow_public_base = env::var("WINDOCKER_FELLOW_PUBLIC_BASE")
+            .unwrap_or_else(|_| "https://vms.ellisoneitel.com".into())
+            .trim_end_matches('/')
+            .to_string();
+        if (!admin_public_base.starts_with("https://")
+            || !fellow_public_base.starts_with("https://"))
+            && !env_bool("WINDOCKER_ALLOW_INSECURE_HTTP", false)
         {
-            return Err("WINDOCKER_PUBLIC_BASE must use https:// (set WINDOCKER_ALLOW_INSECURE_HTTP only for local development)".into());
+            return Err("public bases must use https:// (set WINDOCKER_ALLOW_INSECURE_HTTP only for local development)".into());
         }
         let master_key = env::var("WINDOCKER_MASTER_KEY").map_err(|_| {
             "WINDOCKER_MASTER_KEY is required; generate 32 random bytes and base64-encode them"
@@ -339,6 +380,31 @@ impl Config {
             "GUACAMOLE_JSON_SECRET is required; generate 16 random bytes and hex-encode them"
                 .to_string()
         })?;
+        let admin_host = env::var("WINDOCKER_ADMIN_HOST")
+            .unwrap_or_else(|_| "admin-vms.ellisoneitel.com".into());
+        let fellow_host =
+            env::var("WINDOCKER_FELLOW_HOST").unwrap_or_else(|_| "vms.ellisoneitel.com".into());
+        let local_admin_host =
+            env::var("WINDOCKER_LOCAL_ADMIN_HOST").unwrap_or_else(|_| "10.0.0.148".into());
+        let access = AccessConfig {
+            required: env_bool("WINDOCKER_CLOUDFLARE_REQUIRED", true),
+            team_domain: env::var("WINDOCKER_CF_TEAM_DOMAIN")
+                .unwrap_or_else(|_| "https://ellisoneitel.cloudflareaccess.com".into()),
+            admin_audience: env::var("WINDOCKER_CF_ADMIN_AUD").unwrap_or_default(),
+            fellow_audience: env::var("WINDOCKER_CF_FELLOW_AUD").unwrap_or_default(),
+            admin_host,
+            fellow_host,
+            local_admin_host,
+            trusted_proxies: parse_networks(
+                &env::var("WINDOCKER_TRUSTED_PROXY_CIDRS")
+                    .unwrap_or_else(|_| "172.30.10.0/24".into()),
+                "WINDOCKER_TRUSTED_PROXY_CIDRS",
+            )?,
+            lan_networks: parse_networks(
+                &env::var("WINDOCKER_LAN_CIDRS").unwrap_or_else(|_| "10.0.0.0/24".into()),
+                "WINDOCKER_LAN_CIDRS",
+            )?,
+        };
         Ok(Self {
             listen,
             instances_root: PathBuf::from(
@@ -350,29 +416,36 @@ impl Config {
             ),
             guacamole_internal: env::var("GUACAMOLE_INTERNAL_URL")
                 .unwrap_or_else(|_| "http://guacamole:8080/guacamole".into()),
-            guacamole_public: env::var("GUACAMOLE_PUBLIC_URL")
-                .unwrap_or_else(|_| format!("{public_base}/guacamole")),
+            guacamole_admin_public: env::var("GUACAMOLE_ADMIN_PUBLIC_URL")
+                .unwrap_or_else(|_| format!("{admin_public_base}/guacamole")),
+            guacamole_fellow_public: env::var("GUACAMOLE_FELLOW_PUBLIC_URL")
+                .unwrap_or_else(|_| format!("{fellow_public_base}/guacamole")),
+            guacamole_local_public: env::var("GUACAMOLE_LOCAL_PUBLIC_URL")
+                .unwrap_or_else(|_| "https://10.0.0.148:8443/guacamole".into()),
             secure_cookie: env_bool("WINDOCKER_SECURE_COOKIE", true),
             require_network_guard: env_bool("WINDOCKER_REQUIRE_NETWORK_GUARD", true),
-            upload_limit_bytes: env::var("WINDOCKER_UPLOAD_LIMIT_BYTES")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(20 * 1024 * 1024 * 1024),
-            public_base,
+            media_root: PathBuf::from(
+                env::var("WINDOCKER_MEDIA_ROOT").unwrap_or_else(|_| "/srv/windocker/media".into()),
+            ),
+            admin_public_base,
+            fellow_public_base,
             data_root,
             master_key,
             guacamole_secret,
+            access,
         })
     }
 }
 
 fn bootstrap_admin(auth: &AuthService, db: &ControlDb) -> Result<(), String> {
-    let username = env::var("WINDOCKER_BOOTSTRAP_USERNAME").ok();
+    let email = env::var("WINDOCKER_BOOTSTRAP_EMAIL").ok();
+    let display_name = env::var("WINDOCKER_BOOTSTRAP_DISPLAY_NAME")
+        .unwrap_or_else(|_| "Bootstrap administrator".into());
     let password = env::var("WINDOCKER_BOOTSTRAP_PASSWORD").ok();
-    match (username, password) {
-        (Some(username), Some(password)) => {
-            if auth.bootstrap_admin(&username, &password)? {
-                info!(username, "created bootstrap administrator");
+    match (email, password) {
+        (Some(email), Some(password)) => {
+            if auth.bootstrap_admin(&email, &display_name, &password)? {
+                info!(email, "created bootstrap administrator");
             }
             Ok(())
         }
@@ -380,17 +453,17 @@ fn bootstrap_admin(auth: &AuthService, db: &ControlDb) -> Result<(), String> {
             if db.has_admin()? {
                 Ok(())
             } else {
-                Err("no administrator exists; set WINDOCKER_BOOTSTRAP_USERNAME and WINDOCKER_BOOTSTRAP_PASSWORD for the first start".into())
+                Err("no administrator exists; set WINDOCKER_BOOTSTRAP_EMAIL and WINDOCKER_BOOTSTRAP_PASSWORD for the first start".into())
             }
         }
-        _ => Err("set both WINDOCKER_BOOTSTRAP_USERNAME and WINDOCKER_BOOTSTRAP_PASSWORD, or neither after bootstrap".into()),
+        _ => Err("set both WINDOCKER_BOOTSTRAP_EMAIL and WINDOCKER_BOOTSTRAP_PASSWORD, or neither after bootstrap".into()),
     }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LoginRequest {
-    username: String,
+    email: String,
     password: String,
 }
 
@@ -407,6 +480,9 @@ struct FellowLoginRequest {
 struct SessionResponse {
     role: PrincipalRole,
     instance_id: Option<String>,
+    identity_email: Option<String>,
+    admin_override: bool,
+    must_change_password: bool,
     csrf_token: String,
     expires_at: i64,
 }
@@ -415,17 +491,24 @@ struct SessionResponse {
 #[serde(rename_all = "camelCase")]
 struct SetupResponse {
     initialized: bool,
-    private_preview: bool,
+    server_demo: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct HealthResponse {
+struct PublicHealthResponse {
+    status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminHealthResponse {
     status: &'static str,
     database: bool,
     docker: bool,
     kvm: bool,
     network_guard: NetworkGuardStatus,
+    media_root: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -433,6 +516,8 @@ struct HealthResponse {
 struct AdminInstance {
     instance: InstanceSummary,
     policy: InstancePolicy,
+    readiness: InstanceReadiness,
+    presence: Vec<PresenceRecord>,
     auto_stop: AutoStopStatus,
     access: Option<AccessGrant>,
     undo: Option<RestoreRecord>,
@@ -453,13 +538,11 @@ struct AdminCreateRequest {
     name: String,
     #[serde(default)]
     description: String,
-    iso_upload_id: String,
-    payload_upload_id: Option<String>,
+    iso_media_id: String,
+    package_media_id: String,
     disk_gb: u16,
     ram_gb: u16,
     cpu_cores: u16,
-    windows_username: String,
-    windows_password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -471,6 +554,8 @@ struct PolicyUpdate {
     fellow_can_stop: bool,
     fellow_can_restart: bool,
     fellow_can_snapshot: bool,
+    clipboard_allowed: bool,
+    clipboard_default: bool,
     auto_stop_minutes: Option<u32>,
 }
 
@@ -478,7 +563,79 @@ struct PolicyUpdate {
 #[serde(rename_all = "camelCase")]
 struct AccessRequest {
     username: Option<String>,
+    assigned_email: String,
     expires_at: Option<i64>,
+    override_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminAccountCreateRequest {
+    email: String,
+    display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminAccountUpdateRequest {
+    active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReauthenticateRequest {
+    current_password: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OneTimePasswordResponse {
+    account: AdminAccount,
+    temporary_password: String,
+    shown_once: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CredentialRevealResponse {
+    username: String,
+    password: String,
+    shown_once: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ActiveSessionAcknowledgement {
+    #[serde(default)]
+    acknowledge_active_session: bool,
+}
+
+type ActionQuery = ActiveSessionAcknowledgement;
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct FinalizeRequest {
+    #[serde(default)]
+    acknowledge_active_session: bool,
+    #[serde(default)]
+    confirm_windows_11_pro: bool,
+    #[serde(default)]
+    confirm_pacific_time: bool,
+    #[serde(default)]
+    confirm_package_present: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PresenceHeartbeat {
+    #[serde(default)]
+    desktop_connected: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -500,6 +657,8 @@ struct SnapshotCreateBody {
     restart_after: bool,
     protected: Option<bool>,
     fellow_visible: Option<bool>,
+    #[serde(default)]
+    acknowledge_active_session: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,29 +679,13 @@ struct RestartAfterBody {
 #[derive(Debug, Deserialize)]
 struct DesktopQuery {
     protocol: Option<String>,
+    clipboard: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AuditQuery {
     instance_id: Option<String>,
     limit: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UploadManifest {
-    kind: String,
-    paths: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UploadResponse {
-    id: String,
-    kind: String,
-    bytes: u64,
-    file_count: u64,
-    display_name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -562,18 +705,114 @@ struct FellowSnapshot {
 #[serde(rename_all = "camelCase")]
 struct FellowWorkspace {
     instance: InstanceSummary,
+    readiness: InstanceReadiness,
     policy: InstancePolicy,
     auto_stop: AutoStopStatus,
     snapshots: Vec<FellowSnapshot>,
     undo: Option<RestoreRecord>,
     desktop_available: bool,
     active_job: Option<JobRecord>,
+    presence: Vec<PresenceRecord>,
+    admin_connected: bool,
 }
 
-async fn health(State(state): State<ServerState>) -> Json<HealthResponse> {
+async fn request_identity_gate(
+    State(state): State<ServerState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    let identity = match state.access.verify(request.headers(), peer).await {
+        Ok(identity) => identity,
+        Err(message) => return ApiError::unauthorized(message).into_response(),
+    };
+    let path = request.uri().path();
+    let wrong_surface = match identity.surface {
+        RequestSurface::Admin => {
+            path.starts_with("/v/")
+                || path.starts_with("/api/v1/fellow/")
+                || path == "/api/v1/auth/fellow/login"
+        }
+        RequestSurface::Fellow => {
+            path.starts_with("/api/v1/admin/")
+                || path == "/api/v1/auth/admin/login"
+                || path == "/api/v1/auth/admin/change-password"
+                || path == "/api/v1/setup"
+                || (!path.starts_with("/v/")
+                    && !path.starts_with("/assets/")
+                    && !path.starts_with("/api/v1/")
+                    && path != "/favicon.ico")
+        }
+    };
+    if wrong_surface {
+        return ApiError::not_found("this route is not available on this hostname").into_response();
+    }
+
+    if let Some(token) = cookie_value(request.headers(), SESSION_COOKIE) {
+        match state.auth.authenticate(&token) {
+            Ok(Some(principal)) => {
+                if identity.source == IdentitySource::CloudflareAccess
+                    && (principal.identity_email.as_deref() != identity.email.as_deref()
+                        || principal.identity_subject.as_deref() != identity.subject.as_deref())
+                {
+                    return ApiError::unauthorized(
+                        "the active session belongs to a different verified identity",
+                    )
+                    .into_response();
+                }
+                if identity.source == IdentitySource::LanFallback
+                    && principal.role != PrincipalRole::Admin
+                {
+                    return ApiError::forbidden(
+                        "fellow workspaces are not available through the LAN fallback",
+                    )
+                    .into_response();
+                }
+                if principal.role == PrincipalRole::Admin
+                    && !matches!(
+                        path,
+                        "/api/v1/auth/session"
+                            | "/api/v1/auth/logout"
+                            | "/api/v1/auth/admin/change-password"
+                            | "/api/v1/healthz"
+                    )
+                {
+                    match state.db.admin_by_id(&principal.principal_id) {
+                        Ok(Some(account)) if account.must_change_password => {
+                            return ApiError::forbidden(
+                                "change the bootstrap administrator password before continuing",
+                            )
+                            .into_response()
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return ApiError::unauthorized("administrator no longer exists")
+                                .into_response()
+                        }
+                        Err(error) => return ApiError::internal(error).into_response(),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return ApiError::internal(error).into_response(),
+        }
+    }
+    request.extensions_mut().insert(identity);
+    next.run(request).await
+}
+
+async fn health() -> Json<PublicHealthResponse> {
+    Json(PublicHealthResponse { status: "ok" })
+}
+
+async fn admin_health(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AdminHealthResponse>> {
+    require_principal(&state, &headers, Some(PrincipalRole::Admin), false)?;
     let host = docker::host_info(&state.instances_root);
     let guard = network::status(state.require_network_guard);
-    Json(HealthResponse {
+    Ok(Json(AdminHealthResponse {
         status: if host.docker_accessible && host.kvm_available && guard.healthy {
             "ready"
         } else {
@@ -583,30 +822,36 @@ async fn health(State(state): State<ServerState>) -> Json<HealthResponse> {
         docker: host.docker_accessible,
         kvm: host.kvm_available,
         network_guard: guard,
-    })
+        media_root: state.media.root().to_string_lossy().into_owned(),
+    }))
 }
 
 async fn setup_status(State(state): State<ServerState>) -> ApiResult<Json<SetupResponse>> {
     Ok(Json(SetupResponse {
         initialized: state.db.has_admin().map_err(ApiError::internal)?,
-        private_preview: true,
+        server_demo: true,
     }))
 }
 
 async fn admin_login(
     State(state): State<ServerState>,
-    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    Extension(identity): Extension<RequestIdentity>,
     Json(request): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    let ip_key = format!("all:{}", address.ip());
+    let ip_key = format!("all:{}", identity.client_ip);
     let key = format!(
         "admin:{}:{}",
-        address.ip(),
-        request.username.to_ascii_lowercase()
+        identity.client_ip,
+        request.email.to_ascii_lowercase()
     );
     state.login_throttle.check(&ip_key)?;
     state.login_throttle.check(&key)?;
-    match state.auth.login_admin(&request.username, &request.password) {
+    match state.auth.login_admin(
+        &request.email,
+        &request.password,
+        identity.email.as_deref(),
+        identity.subject.as_deref(),
+    ) {
         Ok(session) => {
             state.login_throttle.success(&ip_key);
             state.login_throttle.success(&key);
@@ -617,9 +862,9 @@ async fn admin_login(
                 "auth.login",
                 "success",
                 "administrator signed in",
-                Some(&address.ip().to_string()),
+                Some(&identity.client_ip.to_string()),
             );
-            Ok(session_response(&state.auth, session))
+            Ok(session_response(&state, session)?)
         }
         Err(_) => {
             state.login_throttle.failure(&ip_key);
@@ -631,39 +876,98 @@ async fn admin_login(
                 "auth.login",
                 "denied",
                 "administrator login failed",
-                Some(&address.ip().to_string()),
+                Some(&identity.client_ip.to_string()),
             );
-            Err(ApiError::unauthorized("invalid username or password"))
+            Err(ApiError::unauthorized("invalid email or password"))
         }
     }
 }
 
+async fn admin_change_password(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<ChangePasswordRequest>,
+) -> ApiResult<StatusCode> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    let account = state
+        .db
+        .admin_by_id(&principal.principal_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::unauthorized("administrator no longer exists"))?;
+    let (_, current_hash, _) = state
+        .db
+        .admin_hash(&account.email)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::unauthorized("administrator is inactive"))?;
+    if !auth::verify_password_hash(&request.current_password, &current_hash) {
+        return Err(ApiError::unauthorized("current password is incorrect"));
+    }
+    let new_hash = auth::hash_password(&request.new_password).map_err(ApiError::bad_request)?;
+    state
+        .db
+        .update_admin_password(&principal.principal_id, &new_hash, false, false)
+        .map_err(ApiError::internal)?;
+    state
+        .db
+        .audit(
+            "admin",
+            &principal.principal_id,
+            None,
+            "admin.password.change",
+            "success",
+            "administrator changed their password",
+            None,
+        )
+        .map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn fellow_login(
     State(state): State<ServerState>,
-    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    Extension(identity): Extension<RequestIdentity>,
     Json(request): Json<FellowLoginRequest>,
 ) -> ApiResult<Response> {
-    let ip_key = format!("all:{}", address.ip());
-    let key = format!("fellow:{}:{}", address.ip(), request.public_id);
+    let verified_email = identity
+        .email
+        .as_deref()
+        .ok_or_else(|| ApiError::forbidden("a verified email identity is required"))?;
+    let ip_key = format!("all:{}", identity.client_ip);
+    let key = format!("fellow:{}:{}", identity.client_ip, request.public_id);
     state.login_throttle.check(&ip_key)?;
     state.login_throttle.check(&key)?;
-    match state
-        .auth
-        .login_fellow(&request.public_id, &request.username, &request.password)
-    {
+    match state.auth.login_fellow(
+        &request.public_id,
+        &request.username,
+        &request.password,
+        verified_email,
+        identity.subject.as_deref(),
+    ) {
         Ok(session) => {
             state.login_throttle.success(&ip_key);
             state.login_throttle.success(&key);
+            let actor_kind = if session.principal.admin_override {
+                "admin"
+            } else {
+                "fellow"
+            };
+            let detail = if session.principal.admin_override {
+                format!(
+                    "administrator {} entered the fellow workspace using the support override",
+                    verified_email
+                )
+            } else {
+                "workspace user signed in".into()
+            };
             let _ = state.db.audit(
-                "fellow",
+                actor_kind,
                 &session.principal.principal_id,
                 session.principal.instance_id.as_deref(),
                 "auth.login",
                 "success",
-                "workspace user signed in",
-                Some(&address.ip().to_string()),
+                &detail,
+                Some(&identity.client_ip.to_string()),
             );
-            Ok(session_response(&state.auth, session))
+            Ok(session_response(&state, session)?)
         }
         Err(_) => {
             state.login_throttle.failure(&ip_key);
@@ -675,7 +979,7 @@ async fn fellow_login(
                 "auth.login",
                 "denied",
                 "workspace login failed",
-                Some(&address.ip().to_string()),
+                Some(&identity.client_ip.to_string()),
             );
             Err(ApiError::unauthorized("invalid workspace credentials"))
         }
@@ -691,8 +995,15 @@ async fn session(
         .filter(|token| AuthService::verify_csrf(&principal, token))
         .ok_or_else(|| ApiError::unauthorized("session verification cookie is missing"))?;
     Ok(Json(SessionResponse {
-        role: principal.role,
-        instance_id: principal.instance_id,
+        role: principal.role.clone(),
+        instance_id: principal.instance_id.clone(),
+        identity_email: principal.identity_email.clone(),
+        admin_override: principal.admin_override,
+        must_change_password: state
+            .db
+            .admin_by_id(&principal.principal_id)
+            .map_err(ApiError::internal)?
+            .is_some_and(|account| account.must_change_password),
         csrf_token: csrf,
         expires_at: principal.expires_at,
     }))
@@ -727,17 +1038,24 @@ async fn logout(State(state): State<ServerState>, headers: HeaderMap) -> ApiResu
     Ok(response)
 }
 
-fn session_response(auth_service: &AuthService, session: RawSession) -> Response {
+fn session_response(state: &ServerState, session: RawSession) -> ApiResult<Response> {
     let max_age = (session.principal.expires_at - Utc::now().timestamp()).max(0);
-    let secure = if auth_service.secure_cookie() {
+    let secure = if state.auth.secure_cookie() {
         "; Secure"
     } else {
         ""
     };
     let csrf = session.csrf;
     let body = SessionResponse {
-        role: session.principal.role,
-        instance_id: session.principal.instance_id,
+        role: session.principal.role.clone(),
+        instance_id: session.principal.instance_id.clone(),
+        identity_email: session.principal.identity_email.clone(),
+        admin_override: session.principal.admin_override,
+        must_change_password: state
+            .db
+            .admin_by_id(&session.principal.principal_id)
+            .map_err(ApiError::internal)?
+            .is_some_and(|account| account.must_change_password),
         csrf_token: csrf.clone(),
         expires_at: session.principal.expires_at,
     };
@@ -757,7 +1075,7 @@ fn session_response(auth_service: &AuthService, session: RawSession) -> Response
         ))
         .unwrap(),
     );
-    response
+    Ok(response)
 }
 
 async fn admin_instances(
@@ -792,8 +1110,17 @@ fn admin_instance_envelope(
         .ensure_policy(&instance.config.id)
         .map_err(ApiError::internal)?;
     let auto_stop = auto_stop_status(&instance, &policy);
+    let package_staged = instance.config.payload.kind == PayloadKind::File;
     Ok(AdminInstance {
         policy,
+        readiness: state
+            .db
+            .ensure_readiness(&instance.config.id, package_staged)
+            .map_err(ApiError::internal)?,
+        presence: state
+            .db
+            .list_presence(&instance.config.id)
+            .map_err(ApiError::internal)?,
         auto_stop,
         access: state
             .db
@@ -821,80 +1148,40 @@ async fn admin_create_instance(
     Json(body): Json<AdminCreateRequest>,
 ) -> ApiResult<(StatusCode, Json<JobRecord>)> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
-    let (iso_kind, iso_path) = state
-        .db
-        .upload(&body.iso_upload_id, &principal.principal_id)
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| {
-            ApiError::bad_request(
-                "ISO upload is missing, already used, or belongs to another administrator",
-            )
-        })?;
-    if iso_kind != "iso" {
-        return Err(ApiError::bad_request(
-            "the selected upload is not a Windows ISO",
-        ));
-    }
-    let payload = match body.payload_upload_id.as_deref() {
-        Some(id) => Some((id.to_string(), state.db.upload(id, &principal.principal_id).map_err(ApiError::internal)?.ok_or_else(|| ApiError::bad_request("payload upload is missing, already used, or belongs to another administrator"))?)),
-        None => None,
-    };
-    let (payload_kind, payload_path) = match payload
-        .as_ref()
-        .map(|(_, (kind, path))| (kind.as_str(), path.clone()))
-    {
-        Some(("payload-file", path)) => (PayloadKind::File, Some(path)),
-        Some(("payload-folder", path)) => (PayloadKind::Folder, Some(path)),
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                "the selected upload is not a payload",
-            ))
-        }
-        None => (PayloadKind::None, None),
-    };
+    let (iso, iso_path) = state
+        .media
+        .resolve(&body.iso_media_id, MediaKind::Iso)
+        .map_err(ApiError::bad_request)?;
+    let (package, package_path) = state
+        .media
+        .resolve(&body.package_media_id, MediaKind::Package)
+        .map_err(ApiError::bad_request)?;
+    let windows_password = auth::generated_password();
     let request = CreateInstanceRequest {
         name: body.name,
         description: body.description,
         iso_path: iso_path.to_string_lossy().into_owned(),
-        iso_transfer: TransferMode::Move,
-        payload_kind,
-        payload_path: payload_path
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
-        payload_transfer: TransferMode::Move,
+        iso_transfer: TransferMode::Reference,
+        payload_kind: PayloadKind::File,
+        payload_path: Some(package_path.to_string_lossy().into_owned()),
+        payload_transfer: TransferMode::Copy,
         disk_gb: body.disk_gb,
         ram_gb: body.ram_gb,
         cpu_cores: body.cpu_cores,
-        username: body.windows_username,
-        windows_password: body.windows_password,
+        username: "winDocker".into(),
+        windows_password,
         network_mode: NetworkMode::Local,
         bind_address: None,
         web_port: None,
         rdp_port: None,
         web_password: None,
+        iso_media_id: Some(iso.id),
+        package_media_id: Some(package.id),
     };
-    let mut claimed_paths = vec![iso_path];
-    if let Some(path) = payload_path {
-        claimed_paths.push(path);
-    }
-    let mut upload_ids = vec![body.iso_upload_id.as_str()];
-    if let Some(id) = body.payload_upload_id.as_deref() {
-        upload_ids.push(id);
-    }
-    state
-        .db
-        .claim_uploads(&upload_ids, &principal.principal_id)
-        .map_err(ApiError::conflict)?;
-    let job = match state
+    let job = state
         .jobs
         .enqueue_create_instance(JobActor::from(&principal), request)
-    {
-        Ok(job) => job,
-        Err(error) => {
-            let _ = state.db.release_upload_paths(&claimed_paths);
-            return Err(job_error(error));
-        }
-    };
+        .map_err(job_error)?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -940,9 +1227,11 @@ async fn admin_delete_instance(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<ActionQuery>,
 ) -> ApiResult<(StatusCode, Json<JobRecord>)> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
     let instance = engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    require_presence_ack(&state, &id, query.acknowledge_active_session)?;
     if instance.runtime_state != RuntimeState::Stopped {
         return Err(ApiError::conflict("stop the instance before deleting it"));
     }
@@ -957,9 +1246,13 @@ async fn admin_lifecycle(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path((id, action)): Path<(String, String)>,
+    Query(query): Query<ActionQuery>,
 ) -> ApiResult<(StatusCode, Json<JobRecord>)> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
     engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    if matches!(action.as_str(), "stop" | "restart") {
+        require_presence_ack(&state, &id, query.acknowledge_active_session)?;
+    }
     let job = state
         .jobs
         .enqueue_lifecycle(JobActor::from(&principal), id, action)
@@ -997,6 +1290,8 @@ async fn admin_update_policy(
             fellow_can_stop: body.fellow_can_stop,
             fellow_can_restart: body.fellow_can_restart,
             fellow_can_snapshot: body.fellow_can_snapshot,
+            clipboard_allowed: body.clipboard_allowed,
+            clipboard_default: body.clipboard_default && body.clipboard_allowed,
             auto_stop_minutes: body.auto_stop_minutes,
             updated_at: Utc::now().to_rfc3339(),
         })
@@ -1037,7 +1332,35 @@ async fn admin_rotate_access(
     Json(body): Json<AccessRequest>,
 ) -> ApiResult<Json<AccessSecretResponse>> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
-    engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    let instance = engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    let readiness = state
+        .db
+        .ensure_readiness(&id, instance.config.payload.kind == PayloadKind::File)
+        .map_err(ApiError::internal)?;
+    let assignment_overridden = !matches!(readiness.state.as_str(), "ready" | "assigned");
+    if assignment_overridden {
+        let reason = body.override_reason.as_deref().ok_or_else(|| {
+            ApiError::conflict(
+                "this VM is not Ready; provide an explicit assignment override reason to continue",
+            )
+        })?;
+        state
+            .db
+            .record_assignment_override(&id, reason, &principal.principal_id)
+            .map_err(ApiError::bad_request)?;
+        state
+            .db
+            .audit(
+                "admin",
+                &principal.principal_id,
+                Some(&id),
+                "assignment.override",
+                "warning",
+                reason,
+                None,
+            )
+            .map_err(ApiError::internal)?;
+    }
     let revision = state
         .vault
         .import_instance_if_needed(&state.instances_root, &id)
@@ -1053,9 +1376,14 @@ async fn admin_rotate_access(
             .revoke_access_grant(&id)
             .map_err(ApiError::internal)?;
     }
-    let (grant, password, password_hash) =
-        auth::new_access_grant(&id, &revision, body.username, body.expires_at)
-            .map_err(ApiError::bad_request)?;
+    let (grant, password, password_hash) = auth::new_access_grant(
+        &id,
+        &revision,
+        body.username,
+        body.assigned_email,
+        body.expires_at,
+    )
+    .map_err(ApiError::bad_request)?;
     state
         .db
         .insert_access_grant(&grant, &password_hash)
@@ -1068,16 +1396,33 @@ async fn admin_rotate_access(
             Some(&id),
             "access.rotate",
             "success",
-            "workspace link and password rotated; prior sessions revoked",
+            &format!(
+                "workspace assigned to {}; link and password rotated; prior sessions revoked",
+                grant.assigned_email
+            ),
             None,
         )
         .map_err(ApiError::internal)?;
-    Ok(Json(AccessSecretResponse {
-        workspace_url: format!("{}/v/{}", state.public_base, grant.public_id),
+    let response = Json(AccessSecretResponse {
+        workspace_url: format!("{}/v/{}", state.fellow_public_base, grant.public_id),
         grant,
         password,
         shown_once: true,
-    }))
+    });
+    if !assignment_overridden {
+        state
+            .db
+            .update_readiness(
+                &id,
+                "assigned",
+                readiness.package_staged,
+                readiness.rdp_verified,
+                readiness.media_detached,
+                readiness.baseline_snapshot_id.as_deref(),
+            )
+            .map_err(ApiError::internal)?;
+    }
+    Ok(response)
 }
 
 async fn admin_revoke_access(
@@ -1090,6 +1435,34 @@ async fn admin_revoke_access(
         .db
         .revoke_access_grant(&id)
         .map_err(ApiError::internal)?;
+    if let Some(instance) = engine::list_instances(&state.instances_root)
+        .map_err(app_error)?
+        .into_iter()
+        .find(|instance| instance.config.id == id)
+    {
+        let readiness = state
+            .db
+            .ensure_readiness(&id, instance.config.payload.kind == PayloadKind::File)
+            .map_err(ApiError::internal)?;
+        if readiness.state == "assigned" {
+            let complete = readiness.package_staged
+                && readiness.rdp_verified
+                && readiness.media_detached
+                && readiness.baseline_snapshot_id.is_some()
+                && instance.config.provisioning_finalized;
+            state
+                .db
+                .update_readiness(
+                    &id,
+                    if complete { "ready" } else { "needs-attention" },
+                    readiness.package_staged,
+                    readiness.rdp_verified,
+                    readiness.media_detached,
+                    readiness.baseline_snapshot_id.as_deref(),
+                )
+                .map_err(ApiError::internal)?;
+        }
+    }
     state
         .db
         .audit(
@@ -1123,6 +1496,7 @@ async fn admin_create_snapshot(
 ) -> ApiResult<(StatusCode, Json<JobRecord>)> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
     engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    require_presence_ack(&state, &id, body.acknowledge_active_session)?;
     let fellow_visible = body.fellow_visible.unwrap_or(false);
     let protected = body.protected.unwrap_or(true) || fellow_visible;
     let job = state
@@ -1160,6 +1534,17 @@ async fn admin_update_snapshot(
                 .ok_or_else(|| ApiError::not_found("snapshot is not indexed"))?;
             if current.instance_id != id {
                 return Err(ApiError::not_found("snapshot not found for this instance"));
+            }
+            let readiness = state
+                .db
+                .ensure_readiness(&id, true)
+                .map_err(ApiError::internal)?;
+            if readiness.baseline_snapshot_id.as_deref() == Some(snapshot_id.as_str())
+                && body.protected == Some(false)
+            {
+                return Err(ApiError::conflict(
+                    "the readiness baseline must remain protected",
+                ));
             }
             let mut snapshot = snapshots::list(&path)
                 .map_err(app_error)?
@@ -1220,6 +1605,15 @@ async fn admin_delete_snapshot(
             let path = instance_path(&state, &id)?;
             let _file_lock = storage::lock_instance(&path).map_err(app_error)?;
             ensure_snapshot_instance(&state, &id, &snapshot_id)?;
+            let readiness = state
+                .db
+                .ensure_readiness(&id, true)
+                .map_err(ApiError::internal)?;
+            if readiness.baseline_snapshot_id.as_deref() == Some(snapshot_id.as_str()) {
+                return Err(ApiError::conflict(
+                    "the readiness baseline cannot be deleted while it defines this VM's Ready state",
+                ));
+            }
             snapshots::delete(&path, &snapshot_id).map_err(app_error)?;
             state
                 .db
@@ -1246,8 +1640,10 @@ async fn admin_restore_snapshot(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path((id, snapshot_id)): Path<(String, String)>,
+    Query(query): Query<ActionQuery>,
 ) -> ApiResult<(StatusCode, Json<JobRecord>)> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    require_presence_ack(&state, &id, query.acknowledge_active_session)?;
     ensure_snapshot_instance(&state, &id, &snapshot_id)?;
     let job = state
         .jobs
@@ -1260,8 +1656,10 @@ async fn admin_undo_restore(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<ActionQuery>,
 ) -> ApiResult<(StatusCode, Json<JobRecord>)> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    require_presence_ack(&state, &id, query.acknowledge_active_session)?;
     let job = state
         .jobs
         .enqueue_undo(JobActor::from(&principal), id)
@@ -1271,15 +1669,300 @@ async fn admin_undo_restore(
 
 async fn admin_desktop(
     State(state): State<ServerState>,
+    Extension(identity): Extension<RequestIdentity>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<DesktopQuery>,
 ) -> ApiResult<Json<Value>> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
     let protocol = query.protocol.as_deref().unwrap_or("rdp");
-    desktop_url(&state, &principal, &id, protocol)
+    desktop_url(
+        &state,
+        &principal,
+        &id,
+        protocol,
+        query.clipboard.unwrap_or(true),
+        identity.source == IdentitySource::LanFallback,
+    )
+    .await
+    .map(Json)
+}
+
+async fn admin_finalize(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<FinalizeRequest>,
+) -> ApiResult<(StatusCode, Json<JobRecord>)> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    require_presence_ack(&state, &id, body.acknowledge_active_session)?;
+    if !body.confirm_windows_11_pro || !body.confirm_pacific_time || !body.confirm_package_present {
+        return Err(ApiError::bad_request(
+            "confirm Windows 11 Pro, Pacific time, and the staged package before finalizing",
+        ));
+    }
+    let instance = engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    if instance.runtime_state != RuntimeState::Stopped {
+        return Err(ApiError::conflict(
+            "stop the VM after validating Windows before finalizing it",
+        ));
+    }
+    let readiness = state
+        .db
+        .ensure_readiness(&id, instance.config.payload.kind == PayloadKind::File)
+        .map_err(ApiError::internal)?;
+    if !readiness.package_staged {
+        return Err(ApiError::conflict(
+            "the required application package is not staged in this VM",
+        ));
+    }
+    if !readiness.rdp_verified {
+        return Err(ApiError::conflict(
+            "open the encrypted RDP desktop successfully before finalizing this VM",
+        ));
+    }
+    state
+        .db
+        .update_readiness(
+            &id,
+            "preparing",
+            readiness.package_staged,
+            readiness.rdp_verified,
+            false,
+            readiness.baseline_snapshot_id.as_deref(),
+        )
+        .map_err(ApiError::internal)?;
+    let job = state
+        .jobs
+        .enqueue_finalize(JobActor::from(&principal), id)
+        .map_err(job_error)?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn admin_reveal_credentials(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ReauthenticateRequest>,
+) -> ApiResult<Json<CredentialRevealResponse>> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    reauthenticate_admin(&state, &principal, &body.current_password)?;
+    engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    let credential = state
+        .db
+        .active_credential(&id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::conflict("Windows credential has not been enrolled"))?;
+    let (_, username, password) = state
+        .vault
+        .decrypt_revision(&credential.id)
+        .map_err(ApiError::internal)?;
+    state
+        .db
+        .audit(
+            "admin",
+            &principal.principal_id,
+            Some(&id),
+            "credential.reveal",
+            "success",
+            "Windows credential revealed after administrator reauthentication",
+            None,
+        )
+        .map_err(ApiError::internal)?;
+    Ok(Json(CredentialRevealResponse {
+        username,
+        password,
+        shown_once: true,
+    }))
+}
+
+async fn admin_presence(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<PresenceRecord>>> {
+    require_principal(&state, &headers, Some(PrincipalRole::Admin), false)?;
+    engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    Ok(Json(
+        state.db.list_presence(&id).map_err(ApiError::internal)?,
+    ))
+}
+
+async fn admin_presence_heartbeat(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<PresenceHeartbeat>,
+) -> ApiResult<StatusCode> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
+    heartbeat(&state, &principal, &id, body.desktop_connected)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_media(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<MediaIndex>> {
+    require_principal(&state, &headers, Some(PrincipalRole::Admin), false)?;
+    Ok(Json(state.media.read().map_err(ApiError::internal)?))
+}
+
+async fn admin_rescan_media(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<MediaIndex>> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    let catalog = state.media.clone();
+    let index = tokio::task::spawn_blocking(move || catalog.rescan())
         .await
-        .map(Json)
+        .map_err(|error| ApiError::internal(format!("media scan worker failed: {error}")))?
+        .map_err(ApiError::bad_request)?;
+    state
+        .db
+        .audit(
+            "admin",
+            &principal.principal_id,
+            None,
+            "media.rescan",
+            "success",
+            &format!("indexed {} read-only server media files", index.items.len()),
+            None,
+        )
+        .map_err(ApiError::internal)?;
+    Ok(Json(index))
+}
+
+async fn admin_accounts(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Vec<AdminAccount>>> {
+    require_principal(&state, &headers, Some(PrincipalRole::Admin), false)?;
+    Ok(Json(state.db.list_admins().map_err(ApiError::internal)?))
+}
+
+async fn admin_create_account(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(body): Json<AdminAccountCreateRequest>,
+) -> ApiResult<(StatusCode, Json<OneTimePasswordResponse>)> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    let email = normalize_email(&body.email)
+        .ok_or_else(|| ApiError::bad_request("administrator email is invalid"))?;
+    let display_name = body.display_name.trim();
+    if display_name.is_empty()
+        || display_name.chars().count() > 80
+        || display_name.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request(
+            "administrator display name must contain 1-80 printable characters",
+        ));
+    }
+    let id = Uuid::new_v4().to_string();
+    let temporary_password = auth::generated_password();
+    let hash = auth::hash_password(&temporary_password).map_err(ApiError::internal)?;
+    state
+        .db
+        .insert_admin(&id, &email, display_name, &hash, true)
+        .map_err(ApiError::bad_request)?;
+    let account = state
+        .db
+        .admin_by_id(&id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::internal("new administrator was not persisted"))?;
+    state
+        .db
+        .audit(
+            "admin",
+            &principal.principal_id,
+            None,
+            "admin.create",
+            "success",
+            &format!("administrator {email} created; Cloudflare policy must be updated manually"),
+            None,
+        )
+        .map_err(ApiError::internal)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(OneTimePasswordResponse {
+            account,
+            temporary_password,
+            shown_once: true,
+        }),
+    ))
+}
+
+async fn admin_update_account(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<AdminAccountUpdateRequest>,
+) -> ApiResult<Json<AdminAccount>> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    if id == principal.principal_id && !body.active {
+        return Err(ApiError::conflict("you cannot deactivate your own account"));
+    }
+    state
+        .db
+        .set_admin_active(&id, body.active)
+        .map_err(ApiError::conflict)?;
+    let account = state
+        .db
+        .admin_by_id(&id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("administrator not found"))?;
+    state
+        .db
+        .audit(
+            "admin",
+            &principal.principal_id,
+            None,
+            "admin.status.update",
+            "success",
+            &format!("administrator {} active={}", account.email, account.active),
+            None,
+        )
+        .map_err(ApiError::internal)?;
+    Ok(Json(account))
+}
+
+async fn admin_reset_password(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<OneTimePasswordResponse>> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    let temporary_password = auth::generated_password();
+    let hash = auth::hash_password(&temporary_password).map_err(ApiError::internal)?;
+    state
+        .db
+        .update_admin_password(&id, &hash, true, true)
+        .map_err(ApiError::conflict)?;
+    let account = state
+        .db
+        .admin_by_id(&id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("administrator not found"))?;
+    state
+        .db
+        .audit(
+            "admin",
+            &principal.principal_id,
+            None,
+            "admin.password.reset",
+            "success",
+            &format!(
+                "administrator {} password reset; prior sessions revoked",
+                account.email
+            ),
+            None,
+        )
+        .map_err(ApiError::internal)?;
+    Ok(Json(OneTimePasswordResponse {
+        account,
+        temporary_password,
+        shown_once: true,
+    }))
 }
 
 async fn admin_audit(
@@ -1317,14 +2000,24 @@ async fn fellow_workspace(
         .db
         .active_job_for_instance(id, "fellow", &principal.principal_id)
         .map_err(ApiError::internal)?;
+    let presence = state.db.list_presence(id).map_err(ApiError::internal)?;
+    let admin_connected = presence
+        .iter()
+        .any(|record| record.actor_kind == "admin" && record.desktop_connected);
     Ok(Json(FellowWorkspace {
         desktop_available: instance.runtime_state == RuntimeState::Running,
+        readiness: state
+            .db
+            .ensure_readiness(id, instance.config.payload.kind == PayloadKind::File)
+            .map_err(ApiError::internal)?,
         instance,
         policy,
         auto_stop,
         snapshots,
         undo,
         active_job,
+        presence,
+        admin_connected,
     }))
 }
 
@@ -1509,147 +2202,31 @@ async fn fellow_undo_restore(
 async fn fellow_desktop(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    Query(query): Query<DesktopQuery>,
 ) -> ApiResult<Json<Value>> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Fellow), true)?;
     let id = fellow_instance(&principal)?.to_string();
-    desktop_url(&state, &principal, &id, "rdp").await.map(Json)
+    desktop_url(
+        &state,
+        &principal,
+        &id,
+        "rdp",
+        query.clipboard.unwrap_or(false),
+        false,
+    )
+    .await
+    .map(Json)
 }
 
-async fn upload_media(
+async fn fellow_presence(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    mut multipart: Multipart,
-) -> ApiResult<(StatusCode, Json<UploadResponse>)> {
-    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
-    let upload_id = Uuid::new_v4().to_string();
-    let staging = state.inbox_root.join(format!(".{upload_id}.partial"));
-    let destination = state.inbox_root.join(&upload_id);
-    async_fs::create_dir(&staging).await.map_err(|error| {
-        ApiError::internal(format!(
-            "could not create upload staging directory: {error}"
-        ))
-    })?;
-    let result = async {
-        let mut manifest: Option<UploadManifest> = None;
-        let mut file_index = 0_usize;
-        let mut total_bytes = 0_u64;
-        while let Some(mut field) = multipart
-            .next_field()
-            .await
-            .map_err(|error| ApiError::bad_request(format!("invalid multipart upload: {error}")))?
-        {
-            match field.name() {
-                Some("manifest") => {
-                    if manifest.is_some() {
-                        return Err(ApiError::bad_request(
-                            "upload contains more than one manifest",
-                        ));
-                    }
-                    let bytes = field.bytes().await.map_err(|error| {
-                        ApiError::bad_request(format!("could not read upload manifest: {error}"))
-                    })?;
-                    if bytes.len() > 1024 * 1024 {
-                        return Err(ApiError::bad_request("upload manifest is too large"));
-                    }
-                    manifest = Some(
-                        serde_json::from_slice(&bytes)
-                            .map_err(|_| ApiError::bad_request("upload manifest is invalid"))?,
-                    );
-                }
-                Some("files") => {
-                    let current_manifest = manifest.as_ref().ok_or_else(|| {
-                        ApiError::bad_request("manifest must be sent before files")
-                    })?;
-                    let relative = current_manifest.paths.get(file_index).ok_or_else(|| {
-                        ApiError::bad_request("upload contains more files than its manifest")
-                    })?;
-                    let relative = safe_relative_path(relative)?;
-                    let output_path = staging.join(&relative);
-                    if let Some(parent) = output_path.parent() {
-                        async_fs::create_dir_all(parent)
-                            .await
-                            .map_err(|error| ApiError::internal(error.to_string()))?;
-                    }
-                    let mut output = async_fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&output_path)
-                        .await
-                        .map_err(|error| {
-                            ApiError::bad_request(format!(
-                                "duplicate or invalid upload path: {error}"
-                            ))
-                        })?;
-                    while let Some(chunk) = field.chunk().await.map_err(|error| {
-                        ApiError::bad_request(format!("upload stream failed: {error}"))
-                    })? {
-                        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-                        if total_bytes > state.upload_limit_bytes {
-                            return Err(ApiError::bad_request(
-                                "upload exceeds the configured server limit",
-                            ));
-                        }
-                        output.write_all(&chunk).await.map_err(|error| {
-                            ApiError::internal(format!("could not write upload: {error}"))
-                        })?;
-                    }
-                    output.sync_all().await.map_err(|error| {
-                        ApiError::internal(format!("could not commit upload: {error}"))
-                    })?;
-                    file_index += 1;
-                }
-                _ => {
-                    return Err(ApiError::bad_request(
-                        "upload contains an unknown multipart field",
-                    ))
-                }
-            }
-        }
-        let manifest =
-            manifest.ok_or_else(|| ApiError::bad_request("upload manifest is missing"))?;
-        validate_upload_manifest(&manifest, file_index)?;
-        let source_path = match manifest.kind.as_str() {
-            "iso" | "payload-file" => staging.join(safe_relative_path(&manifest.paths[0])?),
-            "payload-folder" => staging.clone(),
-            _ => return Err(ApiError::bad_request("unsupported upload kind")),
-        };
-        async_fs::rename(&staging, &destination)
-            .await
-            .map_err(|error| ApiError::internal(format!("could not finalize upload: {error}")))?;
-        let final_path = if manifest.kind == "payload-folder" {
-            destination.clone()
-        } else {
-            destination.join(safe_relative_path(&manifest.paths[0])?)
-        };
-        state
-            .db
-            .insert_upload(
-                &upload_id,
-                &manifest.kind,
-                &final_path,
-                total_bytes,
-                file_index as u64,
-                &principal.principal_id,
-            )
-            .map_err(ApiError::internal)?;
-        Ok(UploadResponse {
-            id: upload_id.clone(),
-            kind: manifest.kind,
-            bytes: total_bytes,
-            file_count: file_index as u64,
-            display_name: source_path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("uploaded media")
-                .to_string(),
-        })
-    }
-    .await;
-    if result.is_err() {
-        let _ = async_fs::remove_dir_all(&staging).await;
-        let _ = async_fs::remove_dir_all(&destination).await;
-    }
-    Ok((StatusCode::CREATED, Json(result?)))
+    Json(body): Json<PresenceHeartbeat>,
+) -> ApiResult<StatusCode> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Fellow), true)?;
+    let id = fellow_instance(&principal)?;
+    heartbeat(&state, &principal, id, body.desktop_connected)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_job(
@@ -1721,6 +2298,8 @@ async fn desktop_url(
     principal: &Principal,
     instance_id: &str,
     protocol: &str,
+    clipboard_requested: bool,
+    local_surface: bool,
 ) -> ApiResult<Value> {
     network::require_ready(state.require_network_guard).map_err(ApiError::conflict)?;
     let instance = engine::get_instance(&state.instances_root, instance_id).map_err(app_error)?;
@@ -1736,10 +2315,19 @@ async fn desktop_url(
     }
     let relay = docker::dispatcher_relay_host(&instance.config, protocol).map_err(app_error)?;
     let session_name = format!("{}-{}", principal.role.as_str(), &principal.session_id[..8]);
+    let policy = state
+        .db
+        .ensure_policy(instance_id)
+        .map_err(ApiError::internal)?;
+    let clipboard_enabled = if principal.role == PrincipalRole::Fellow {
+        clipboard_requested && policy.clipboard_allowed
+    } else {
+        clipboard_requested
+    };
     let url = if protocol == "vnc" {
         state
             .guacamole
-            .vnc_url(&session_name, &relay)
+            .vnc_url(&session_name, &relay, local_surface)
             .await
             .map_err(ApiError::conflict)?
     } else if protocol == "rdp" {
@@ -1754,13 +2342,44 @@ async fn desktop_url(
             .map_err(ApiError::internal)?;
         let result = state
             .guacamole
-            .rdp_url(&session_name, &relay, &username, &password)
+            .rdp_url(
+                &session_name,
+                &relay,
+                &username,
+                &password,
+                principal.role == PrincipalRole::Fellow,
+                local_surface,
+                clipboard_enabled,
+            )
             .await;
         password.zeroize();
         result.map_err(ApiError::conflict)?
     } else {
         return Err(ApiError::bad_request("desktop protocol must be rdp or vnc"));
     };
+    heartbeat(state, principal, instance_id, true)?;
+    if principal.role == PrincipalRole::Admin && protocol == "rdp" {
+        let readiness = state
+            .db
+            .ensure_readiness(
+                instance_id,
+                instance.config.payload.kind == PayloadKind::File,
+            )
+            .map_err(ApiError::internal)?;
+        if !readiness.rdp_verified && !instance.config.provisioning_finalized {
+            state
+                .db
+                .update_readiness(
+                    instance_id,
+                    "installing",
+                    readiness.package_staged,
+                    true,
+                    readiness.media_detached,
+                    readiness.baseline_snapshot_id.as_deref(),
+                )
+                .map_err(ApiError::internal)?;
+        }
+    }
     state
         .db
         .audit(
@@ -1769,11 +2388,13 @@ async fn desktop_url(
             Some(instance_id),
             "desktop.launch",
             "success",
-            protocol,
+            &format!("{protocol}; clipboard={clipboard_enabled}"),
             None,
         )
         .map_err(ApiError::internal)?;
-    Ok(json!({ "url": url, "expiresInSeconds": 60, "protocol": protocol }))
+    Ok(
+        json!({ "url": url, "expiresInSeconds": 60, "protocol": protocol, "clipboardEnabled": clipboard_enabled }),
+    )
 }
 
 fn fellow_snapshots(state: &ServerState, instance_id: &str) -> ApiResult<Vec<FellowSnapshot>> {
@@ -1857,6 +2478,81 @@ fn fellow_instance(principal: &Principal) -> ApiResult<&str> {
         .ok_or_else(|| ApiError::forbidden("session is not assigned to an instance"))
 }
 
+fn heartbeat(
+    state: &ServerState,
+    principal: &Principal,
+    instance_id: &str,
+    desktop_connected: bool,
+) -> ApiResult<()> {
+    let email = principal
+        .identity_email
+        .as_deref()
+        .unwrap_or("local-administrator");
+    let actor_kind = if principal.admin_override || principal.role == PrincipalRole::Admin {
+        "admin"
+    } else {
+        "fellow"
+    };
+    state
+        .db
+        .heartbeat_presence(
+            &principal.session_id,
+            instance_id,
+            actor_kind,
+            email,
+            desktop_connected,
+        )
+        .map_err(ApiError::internal)
+}
+
+fn require_presence_ack(
+    state: &ServerState,
+    instance_id: &str,
+    acknowledged: bool,
+) -> ApiResult<()> {
+    let active = state
+        .db
+        .list_presence(instance_id)
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .filter(|record| record.actor_kind == "fellow")
+        .collect::<Vec<_>>();
+    if !active.is_empty() && !acknowledged {
+        return Err(ApiError::conflict(format!(
+            "a fellow currently has this workspace open ({}); acknowledge the active session before continuing",
+            active
+                .iter()
+                .map(|record| record.email.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn reauthenticate_admin(
+    state: &ServerState,
+    principal: &Principal,
+    password: &str,
+) -> ApiResult<()> {
+    let account = state
+        .db
+        .admin_by_id(&principal.principal_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::unauthorized("administrator no longer exists"))?;
+    let (_, hash, _) = state
+        .db
+        .admin_hash(&account.email)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::unauthorized("administrator is inactive"))?;
+    if !auth::verify_password_hash(password, &hash) {
+        return Err(ApiError::unauthorized(
+            "administrator password is incorrect",
+        ));
+    }
+    Ok(())
+}
+
 fn authorize_job(principal: &Principal, job: &JobRecord) -> ApiResult<()> {
     if principal.role == PrincipalRole::Admin
         || (job.actor_kind == "fellow"
@@ -1913,71 +2609,6 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
             let (key, value) = part.trim().split_once('=')?;
             (key == name).then(|| value.to_string())
         })
-}
-
-fn safe_relative_path(value: &str) -> ApiResult<PathBuf> {
-    if value.is_empty()
-        || value.len() > 1024
-        || value.contains('\\')
-        || value.chars().any(char::is_control)
-    {
-        return Err(ApiError::bad_request("upload path is invalid"));
-    }
-    let path = FsPath::new(value);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err(ApiError::bad_request(
-            "upload paths must be safe relative paths",
-        ));
-    }
-    Ok(path.to_path_buf())
-}
-
-fn validate_upload_manifest(manifest: &UploadManifest, files_received: usize) -> ApiResult<()> {
-    if manifest.paths.is_empty() || manifest.paths.len() != files_received {
-        return Err(ApiError::bad_request(
-            "upload file count does not match its manifest",
-        ));
-    }
-    if manifest.paths.len() > 20_000 {
-        return Err(ApiError::bad_request("upload contains too many files"));
-    }
-    let mut normalized = std::collections::HashSet::new();
-    for path in &manifest.paths {
-        let safe = safe_relative_path(path)?;
-        if !normalized.insert(safe) {
-            return Err(ApiError::bad_request(
-                "upload manifest contains duplicate paths",
-            ));
-        }
-    }
-    match manifest.kind.as_str() {
-        "iso" => {
-            if manifest.paths.len() != 1
-                || !manifest.paths[0].to_ascii_lowercase().ends_with(".iso")
-            {
-                return Err(ApiError::bad_request(
-                    "ISO uploads must contain exactly one .iso file",
-                ));
-            }
-        }
-        "payload-file" if manifest.paths.len() != 1 => {
-            return Err(ApiError::bad_request(
-                "single-file payload must contain exactly one file",
-            ))
-        }
-        "payload-folder" => {}
-        "payload-file" => {}
-        _ => {
-            return Err(ApiError::bad_request(
-                "upload kind must be iso, payload-file, or payload-folder",
-            ))
-        }
-    }
-    Ok(())
 }
 
 fn app_error(error: crate::error::AppError) -> ApiError {
@@ -2306,24 +2937,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upload_paths_cannot_escape_staging() {
-        for path in [
-            "../secret",
-            "/etc/passwd",
-            "folder/../../secret",
-            "folder\\file",
-            "folder/bad\nname",
-        ] {
-            assert!(safe_relative_path(path).is_err());
-        }
-        assert_eq!(
-            safe_relative_path("drivers/tool.msi").unwrap(),
-            PathBuf::from("drivers/tool.msi")
-        );
-    }
-
-    #[test]
-    fn private_preview_defaults_fail_closed() {
+    fn boolean_environment_defaults_are_applied() {
         assert!(env_bool(
             "A_WINDOCKER_TEST_VARIABLE_THAT_DOES_NOT_EXIST",
             true

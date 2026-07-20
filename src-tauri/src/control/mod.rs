@@ -1,7 +1,9 @@
+mod access;
 mod auth;
 mod db;
 mod guacamole;
 mod jobs;
+mod media;
 mod network;
 mod server;
 mod vault;
