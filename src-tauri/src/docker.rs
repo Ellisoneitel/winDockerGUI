@@ -523,6 +523,7 @@ fn safe_runtime_identifier(variable: &str, default: &str, max_length: usize) -> 
 pub fn runtime_state(_instance_path: &Path, config: &InstanceConfig) -> (RuntimeState, String) {
     let output = Command::new("docker")
         .args([
+            "container",
             "inspect",
             "--format",
             "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}",
@@ -577,6 +578,7 @@ pub fn runtime_state(_instance_path: &Path, config: &InstanceConfig) -> (Runtime
 pub fn runtime_started_at(config: &InstanceConfig) -> AppResult<Option<DateTime<Utc>>> {
     let output = Command::new("docker")
         .args([
+            "container",
             "inspect",
             "--format",
             "{{.State.StartedAt}}",

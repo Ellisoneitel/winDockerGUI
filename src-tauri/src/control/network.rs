@@ -34,6 +34,7 @@ pub fn status(required: bool) -> NetworkGuardStatus {
     let stream_network_ready = docker_success(&["network", "inspect", &stream_network]);
     let guard_container_ready = Command::new("docker")
         .args([
+            "container",
             "inspect",
             "--format",
             "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}",
