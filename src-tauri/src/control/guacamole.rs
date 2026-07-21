@@ -51,6 +51,34 @@ fn default_data_source() -> String {
     "json".into()
 }
 
+fn rdp_parameters(
+    relay_hostname: &str,
+    username: &str,
+    password: &str,
+    clipboard_enabled: bool,
+) -> BTreeMap<String, String> {
+    let mut parameters = BTreeMap::new();
+    parameters.insert("hostname".into(), relay_hostname.into());
+    parameters.insert("port".into(), "3389".into());
+    parameters.insert("username".into(), username.into());
+    parameters.insert("password".into(), password.into());
+    // The unattended Windows image enables TLS-encrypted RDP but explicitly
+    // disables the NLA requirement. Forcing NLA causes FreeRDP to abort during
+    // CredSSP negotiation even though the same account authenticates over TLS.
+    parameters.insert("security".into(), "tls".into());
+    parameters.insert("ignore-cert".into(), "true".into());
+    parameters.insert("resize-method".into(), "display-update".into());
+    parameters.insert("enable-wallpaper".into(), "false".into());
+    parameters.insert("enable-font-smoothing".into(), "true".into());
+    parameters.insert("enable-drive".into(), "false".into());
+    parameters.insert("disable-upload".into(), "true".into());
+    parameters.insert("disable-download".into(), "true".into());
+    parameters.insert("disable-copy".into(), (!clipboard_enabled).to_string());
+    parameters.insert("disable-paste".into(), (!clipboard_enabled).to_string());
+    parameters.insert("enable-audio".into(), "true".into());
+    parameters
+}
+
 impl GuacamoleBroker {
     pub fn new(
         internal_base: String,
@@ -87,22 +115,7 @@ impl GuacamoleBroker {
         local_surface: bool,
         clipboard_enabled: bool,
     ) -> Result<String, String> {
-        let mut parameters = BTreeMap::new();
-        parameters.insert("hostname".into(), relay_hostname.into());
-        parameters.insert("port".into(), "3389".into());
-        parameters.insert("username".into(), username.into());
-        parameters.insert("password".into(), password.into());
-        parameters.insert("security".into(), "nla".into());
-        parameters.insert("ignore-cert".into(), "true".into());
-        parameters.insert("resize-method".into(), "display-update".into());
-        parameters.insert("enable-wallpaper".into(), "false".into());
-        parameters.insert("enable-font-smoothing".into(), "true".into());
-        parameters.insert("enable-drive".into(), "false".into());
-        parameters.insert("disable-upload".into(), "true".into());
-        parameters.insert("disable-download".into(), "true".into());
-        parameters.insert("disable-copy".into(), (!clipboard_enabled).to_string());
-        parameters.insert("disable-paste".into(), (!clipboard_enabled).to_string());
-        parameters.insert("enable-audio".into(), "true".into());
+        let parameters = rdp_parameters(relay_hostname, username, password, clipboard_enabled);
         let public_base = if local_surface {
             &self.local_public_base
         } else if fellow_surface {
@@ -198,6 +211,32 @@ pub fn encrypt_json(key: &[u8; 16], plaintext: &[u8]) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rdp_uses_encrypted_tls_and_preserves_transfer_controls() {
+        let parameters = rdp_parameters("relay", "user", "secret", false);
+        assert_eq!(parameters.get("security").map(String::as_str), Some("tls"));
+        assert_eq!(
+            parameters.get("ignore-cert").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            parameters.get("disable-upload").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            parameters.get("disable-download").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            parameters.get("disable-copy").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            parameters.get("disable-paste").map(String::as_str),
+            Some("true")
+        );
+    }
 
     #[test]
     fn encrypted_json_round_trips_and_has_valid_hmac() {

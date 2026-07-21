@@ -107,8 +107,8 @@ The repository does not run this deployment automatically. Read [Server-demo dep
 3. Rescan the read-only media catalog and create a VM. Windows 11 Pro, `en-US`, and the local account `winDocker` are configured defaults; Pacific time is an explicit administrator verification during finalization.
 4. Start the VM and finish Windows installation through the administrator installation console.
 5. Confirm the package exists at `C:\OEM\Payload\<original-filename>`; install it manually if the test image requires it.
-6. Open the encrypted RDP desktop once so the control plane records RDP readiness.
-7. Review the finalization checklist and finalize. The resulting protected baseline is the recovery point if a later restore fails.
+6. Open the encrypted RDP desktop and confirm that automatic Windows sign-in reaches the desktop without a reconnect or authentication error.
+7. Review the finalization checklist, explicitly confirm the working RDP session, and finalize. The resulting protected baseline is the recovery point if a later restore fails.
 8. Assign the Ready VM to the tester's exact Cloudflare-authenticated email and share its path link, username, and generated password through a private channel.
 
 ## Validation

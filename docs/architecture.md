@@ -125,7 +125,7 @@ Any failed finalization -> Needs attention -> administrator repairs and retries
 Finalization requires:
 
 1. a staged `.msix` package;
-2. an administrator-generated browser RDP connection, confirming the configured RDP path;
+2. an administrator-confirmed browser RDP session that reached the Windows desktop successfully;
 3. a stopped VM before archive creation;
 4. a protected baseline snapshot;
 5. successful provisioning-media detachment.

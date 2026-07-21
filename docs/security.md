@@ -71,7 +71,7 @@ Guacamole receives a 60-second JSON authentication object signed with HMAC-SHA-2
 
 Browser desktop policy is:
 
-- RDP with NLA for tester and normal administrator access;
+- TLS-encrypted RDP for tester and normal administrator access. The guest endpoint is reachable only through its private relay; Guacamole is forced to TLS because the unattended Windows image does not require NLA;
 - VNC only for administrator installation/recovery;
 - automatic display resize;
 - drive redirection, upload, and download disabled;

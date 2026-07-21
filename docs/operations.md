@@ -65,8 +65,8 @@ The browser has no media upload/delete endpoint. Testers have no file-delivery f
 5. Start the VM and use the administrator VNC installation console when RDP is not yet available.
 6. Choose/verify Windows 11 Pro from a multi-edition ISO. `en-US` is configured; set the Windows time zone to Pacific Time during setup.
 7. Complete Windows setup. Confirm `C:\OEM\Payload\<original-filename>` is present. Install it manually if required; WinDocker never runs an installation script.
-8. Enable/verify Windows RDP and open the administrator RDP desktop once. This records the RDP readiness check.
-9. Stop the VM, review the checklist, explicitly confirm Windows 11 Pro, Pacific Time, and the package's original filename under `C:\OEM\Payload`, then Finalize.
+8. Enable/verify Windows RDP and open the administrator RDP desktop. Confirm that automatic sign-in reaches the Windows desktop without a reconnect or authentication error.
+9. Stop the VM, review the checklist, explicitly confirm the successful encrypted RDP session, Windows 11 Pro, Pacific Time, and the package's original filename under `C:\OEM\Payload`, then Finalize.
 
 Finalization creates a protected baseline, rewrites the workload without provisioning ISO/OEM mounts, removes the instance ISO link, marks Ready, and leaves the VM stopped. A failure marks Needs attention; inspect the job error and instance files before retrying. Do not assign a partially finalized VM without understanding and recording an override reason.
 

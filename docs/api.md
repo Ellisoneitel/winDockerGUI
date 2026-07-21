@@ -221,7 +221,7 @@ Heartbeat body:
 
 When tester presence is active, disruptive administrator routes require `acknowledgeActiveSession=true`. Lifecycle/delete/restore/undo routes receive it as a query value. Snapshot create and Finalize receive it in the JSON body.
 
-Administrator RDP honors its requested clipboard value; tester RDP additionally enforces the per-VM administrator policy. VNC is administrator-only. Successful administrator RDP URL generation records the readiness RDP check.
+Administrator RDP honors its requested clipboard value; tester RDP additionally enforces the per-VM administrator policy. VNC is administrator-only. Generating a desktop URL does not claim that Windows accepted the connection. The administrator explicitly confirms a successful encrypted desktop session in the finalization checklist.
 
 ## Administrator accounts and audit
 

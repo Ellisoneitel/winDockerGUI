@@ -38,6 +38,13 @@ export interface InstanceReadiness {
   updatedAt: string;
 }
 
+export interface FinalizeConfirmations {
+  confirmWindows11Pro: boolean;
+  confirmPacificTime: boolean;
+  confirmPackagePresent: boolean;
+  confirmRdpDesktop: boolean;
+}
+
 export interface PresenceRecord {
   sessionId: string;
   instanceId: string;
@@ -221,7 +228,7 @@ export const webApi = {
   adminPolicy: (id: string, body: Omit<InstancePolicy, "instanceId" | "updatedAt">) => request<InstancePolicy>(`/admin/instances/${id}/policy`, { method: "PUT", body: JSON.stringify(body) }),
   rotateAccess: (id: string, assignedEmail: string, username?: string, expiresAt?: number, overrideReason?: string) => request<{ grant: AccessGrant; password: string; workspaceUrl: string; shownOnce: boolean }>(`/admin/instances/${id}/access`, { method: "POST", body: JSON.stringify({ assignedEmail, username, expiresAt, overrideReason }) }),
   revokeAccess: (id: string) => request<void>(`/admin/instances/${id}/access`, { method: "DELETE" }),
-  finalize: (id: string, acknowledge = false) => request<JobRecord>(`/admin/instances/${id}/finalize`, { method: "POST", body: JSON.stringify({ acknowledgeActiveSession: acknowledge, confirmWindows11Pro: true, confirmPacificTime: true, confirmPackagePresent: true }) }),
+  finalize: (id: string, confirmations: FinalizeConfirmations, acknowledge = false) => request<JobRecord>(`/admin/instances/${id}/finalize`, { method: "POST", body: JSON.stringify({ acknowledgeActiveSession: acknowledge, ...confirmations }) }),
   revealCredentials: (id: string, currentPassword: string) => request<{ username: string; password: string; shownOnce: boolean }>(`/admin/instances/${id}/credentials/reveal`, { method: "POST", body: JSON.stringify({ currentPassword }) }),
   adminPresence: (id: string, desktopConnected: boolean) => request<void>(`/admin/instances/${id}/presence`, { method: "POST", body: JSON.stringify({ desktopConnected }) }),
   media: () => request<MediaIndex>("/admin/media"),

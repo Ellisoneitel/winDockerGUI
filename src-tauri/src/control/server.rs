@@ -629,6 +629,8 @@ struct FinalizeRequest {
     confirm_pacific_time: bool,
     #[serde(default)]
     confirm_package_present: bool,
+    #[serde(default)]
+    confirm_rdp_desktop: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1696,9 +1698,13 @@ async fn admin_finalize(
 ) -> ApiResult<(StatusCode, Json<JobRecord>)> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
     require_presence_ack(&state, &id, body.acknowledge_active_session)?;
-    if !body.confirm_windows_11_pro || !body.confirm_pacific_time || !body.confirm_package_present {
+    if !body.confirm_windows_11_pro
+        || !body.confirm_pacific_time
+        || !body.confirm_package_present
+        || !body.confirm_rdp_desktop
+    {
         return Err(ApiError::bad_request(
-            "confirm Windows 11 Pro, Pacific time, and the staged package before finalizing",
+            "confirm Windows 11 Pro, Pacific time, the staged package, and a successful encrypted RDP desktop before finalizing",
         ));
     }
     let instance = engine::get_instance(&state.instances_root, &id).map_err(app_error)?;
@@ -1716,18 +1722,13 @@ async fn admin_finalize(
             "the required application package is not staged in this VM",
         ));
     }
-    if !readiness.rdp_verified {
-        return Err(ApiError::conflict(
-            "open the encrypted RDP desktop successfully before finalizing this VM",
-        ));
-    }
     state
         .db
         .update_readiness(
             &id,
             "preparing",
             readiness.package_staged,
-            readiness.rdp_verified,
+            true,
             false,
             readiness.baseline_snapshot_id.as_deref(),
         )
@@ -2358,28 +2359,6 @@ async fn desktop_url(
         return Err(ApiError::bad_request("desktop protocol must be rdp or vnc"));
     };
     heartbeat(state, principal, instance_id, true)?;
-    if principal.role == PrincipalRole::Admin && protocol == "rdp" {
-        let readiness = state
-            .db
-            .ensure_readiness(
-                instance_id,
-                instance.config.payload.kind == PayloadKind::File,
-            )
-            .map_err(ApiError::internal)?;
-        if !readiness.rdp_verified && !instance.config.provisioning_finalized {
-            state
-                .db
-                .update_readiness(
-                    instance_id,
-                    "installing",
-                    readiness.package_staged,
-                    true,
-                    readiness.media_detached,
-                    readiness.baseline_snapshot_id.as_deref(),
-                )
-                .map_err(ApiError::internal)?;
-        }
-    }
     state
         .db
         .audit(
