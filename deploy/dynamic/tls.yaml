@@ -7,4 +7,7 @@ tls:
   options:
     default:
       minVersion: VersionTLS12
-      sniStrict: true
+      # Browsers connecting to a literal IP do not reliably send SNI. This
+      # listener is bound only to the configured LAN address, and Traefik's
+      # local router still requires that exact Host value.
+      sniStrict: false
