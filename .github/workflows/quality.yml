@@ -39,6 +39,8 @@ jobs:
           docker compose --env-file deploy/.env.example -f deploy/compose.yaml config --quiet
       - name: Build production controller
         run: docker build --file deploy/controller.Dockerfile --tag windocker/controller:ci .
+      - name: Exercise first-run bootstrap
+        run: ./scripts/test-bootstrap.sh windocker/controller:ci
       - name: Exercise the packaged controller
         run: ./scripts/test-controller-image.sh windocker/controller:ci
       - name: Build network guard

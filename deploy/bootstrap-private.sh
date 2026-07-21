@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
+
+on_unexpected_error() {
+  local status=$?
+  local line="${BASH_LINENO[0]:-unknown}"
+  echo "Bootstrap stopped unexpectedly near line $line (exit $status). No service was started." >&2
+  exit "$status"
+}
+trap on_unexpected_error ERR
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="$ROOT/.env"
@@ -63,9 +71,31 @@ if [[ "$ADMIN_AUD" == "$FELLOW_AUD" ]]; then
   exit 1
 fi
 
-DATA_FS="$(findmnt -n -o FSTYPE -T "$(dirname "$DATA_ROOT")")"
-MEDIA_FS="$(findmnt -n -o FSTYPE -T "$(dirname "$MEDIA_ROOT")")"
-if [[ "$DATA_FS" == fuse.mergerfs || "$MEDIA_FS" == fuse.mergerfs ]]; then
+existing_ancestor() {
+  local path="$1"
+  while [[ ! -e "$path" ]]; do
+    local parent
+    parent="$(dirname -- "$path")"
+    if [[ "$parent" == "$path" ]]; then
+      echo "Could not find an existing parent for $1" >&2
+      return 1
+    fi
+    path="$parent"
+  done
+  printf '%s\n' "$path"
+}
+
+DATA_PROBE="$(existing_ancestor "$DATA_ROOT")"
+MEDIA_PROBE="$(existing_ancestor "$MEDIA_ROOT")"
+if ! DATA_FS="$(findmnt -n -o FSTYPE -T "$DATA_PROBE")"; then
+  echo "Could not determine the filesystem for $DATA_ROOT using existing parent $DATA_PROBE" >&2
+  exit 1
+fi
+if ! MEDIA_FS="$(findmnt -n -o FSTYPE -T "$MEDIA_PROBE")"; then
+  echo "Could not determine the filesystem for $MEDIA_ROOT using existing parent $MEDIA_PROBE" >&2
+  exit 1
+fi
+if [[ "$DATA_FS" == *mergerfs* || "$MEDIA_FS" == *mergerfs* ]]; then
   echo "Refusing to place demo data or media on mergerfs. Choose NVMe-backed paths." >&2
   exit 1
 fi
