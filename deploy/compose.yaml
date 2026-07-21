@@ -136,6 +136,10 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=128m,mode=1777
+      # FreeRDP needs a writable home for its per-user runtime state. Keep the
+      # image root read-only and provide only this small, private RAM-backed
+      # directory to the unprivileged guacd user (UID/GID 1000).
+      - /home/guacd:size=32m,mode=0700,uid=1000,gid=1000
 
   network-guard:
     build:

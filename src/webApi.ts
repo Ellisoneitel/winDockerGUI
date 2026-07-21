@@ -120,7 +120,7 @@ export interface JobRecord {
   total: number;
   outputBytes: number;
   bytesPerSecond: number;
-  etaSeconds?: number;
+  etaSeconds?: number | null;
   message: string;
   restartAfter: boolean;
   cancellable: boolean;

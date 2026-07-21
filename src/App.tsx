@@ -201,7 +201,7 @@ function OperationStack({ progressItems, onCancel }: { progressItems: OperationP
       progress.total > 0 ? `${formatBytes(progress.current)} of ${formatBytes(progress.total)}` : undefined,
       progress.outputBytes > 0 ? `${formatBytes(progress.outputBytes)} archive` : undefined,
       progress.bytesPerSecond > 0 ? `${formatBytes(progress.bytesPerSecond)}/s` : undefined,
-      progress.etaSeconds !== undefined && progress.etaSeconds > 0 ? `about ${formatEta(progress.etaSeconds)} left` : undefined,
+      progress.etaSeconds != null && progress.etaSeconds > 0 ? `about ${formatEta(progress.etaSeconds)} left` : undefined,
     ].filter(Boolean).join(" · ");
     return <section className="operation-card" key={progress.operationId}><div className="operation-card-heading"><span className="operation-mini-icon"><HardDrive /></span><div><strong>{progress.message}</strong><small>{progress.phase}</small></div>{progress.cancellable && <button className="button small danger-subtle" onClick={() => onCancel(progress.operationId)}>Cancel</button>}</div><div className={`progress-track ${percent === undefined ? "indeterminate" : ""}`}><i style={percent !== undefined ? { width: `${percent}%` } : undefined} /></div>{details && <p>{details}</p>}</section>;
   })}</div>;

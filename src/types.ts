@@ -148,7 +148,7 @@ export interface OperationProgress {
   message: string;
   outputBytes: number;
   bytesPerSecond: number;
-  etaSeconds?: number;
+  etaSeconds?: number | null;
   cancellable: boolean;
 }
 
