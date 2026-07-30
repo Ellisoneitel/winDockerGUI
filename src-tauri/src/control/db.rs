@@ -2,6 +2,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -61,6 +62,56 @@ pub struct AdminAccount {
     pub must_change_password: bool,
     pub created_at: String,
     pub last_login_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudflareSyncRecord {
+    pub mode: String,
+    pub status: String,
+    pub pending: bool,
+    pub reason: String,
+    pub attempt_count: u32,
+    pub next_attempt_at: Option<i64>,
+    pub last_attempt_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub last_observed_at: Option<String>,
+    pub last_error: Option<String>,
+    pub account_id: Option<String>,
+    pub admin_application_id: Option<String>,
+    pub admin_policy_id: Option<String>,
+    pub admin_policy_kind: Option<String>,
+    pub admin_structure_hash: Option<String>,
+    pub fellow_application_id: Option<String>,
+    pub fellow_policy_id: Option<String>,
+    pub fellow_policy_kind: Option<String>,
+    pub fellow_structure_hash: Option<String>,
+    pub desired_admin_hash: Option<String>,
+    pub desired_fellow_hash: Option<String>,
+    pub applied_admin_hash: Option<String>,
+    pub applied_fellow_hash: Option<String>,
+    pub desired_admin_count: u32,
+    pub desired_fellow_count: u32,
+    pub last_backup_at: Option<String>,
+    pub adopted_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CloudflareObservationRecord {
+    pub account_id: String,
+    pub admin_application_id: String,
+    pub admin_policy_id: String,
+    pub admin_policy_kind: String,
+    pub admin_structure_hash: String,
+    pub fellow_application_id: String,
+    pub fellow_policy_id: String,
+    pub fellow_policy_kind: String,
+    pub fellow_structure_hash: String,
+    pub desired_admin_hash: String,
+    pub desired_fellow_hash: String,
+    pub desired_admin_count: u32,
+    pub desired_fellow_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -393,8 +444,45 @@ CREATE TABLE IF NOT EXISTS presence (
   last_seen_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS presence_instance_idx ON presence(instance_id,last_seen_at DESC);
+CREATE TABLE IF NOT EXISTS cloudflare_sync_state (
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  mode TEXT NOT NULL DEFAULT 'disabled',
+  status TEXT NOT NULL DEFAULT 'disabled',
+  pending INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT 'initial configuration',
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER,
+  last_attempt_at TEXT,
+  last_success_at TEXT,
+  last_observed_at TEXT,
+  last_error TEXT,
+  account_id TEXT,
+  admin_application_id TEXT,
+  admin_policy_id TEXT,
+  admin_policy_kind TEXT,
+  admin_structure_hash TEXT,
+  fellow_application_id TEXT,
+  fellow_policy_id TEXT,
+  fellow_policy_kind TEXT,
+  fellow_structure_hash TEXT,
+  desired_admin_hash TEXT,
+  desired_fellow_hash TEXT,
+  applied_admin_hash TEXT,
+  applied_fellow_hash TEXT,
+  desired_admin_count INTEGER NOT NULL DEFAULT 0,
+  desired_fellow_count INTEGER NOT NULL DEFAULT 0,
+  last_backup_at TEXT,
+  adopted_at TEXT,
+  updated_at TEXT NOT NULL
+);
 "#,
         ).map_err(|error| format!("could not migrate control database: {error}"))?;
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO cloudflare_sync_state(id,updated_at) VALUES(1,?1)",
+                [Utc::now().to_rfc3339()],
+            )
+            .map_err(|error| error.to_string())?;
         for (table, column, definition) in [
             ("admins", "email", "TEXT"),
             ("admins", "display_name", "TEXT"),
@@ -460,6 +548,12 @@ CREATE INDEX IF NOT EXISTS presence_instance_idx ON presence(instance_id,last_se
                 [Utc::now().to_rfc3339()],
             )
             .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(3, ?1)",
+                [Utc::now().to_rfc3339()],
+            )
+            .map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())
     }
 
@@ -481,13 +575,18 @@ CREATE INDEX IF NOT EXISTS presence_instance_idx ON presence(instance_id,last_se
         password_hash: &str,
         must_change_password: bool,
     ) -> DbResult<()> {
-        self.connect()?
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute(
                 "INSERT INTO admins(id,username,email,display_name,password_hash,must_change_password,created_at) VALUES(?1,?2,?2,?3,?4,?5,?6)",
                 params![id, email, display_name, password_hash, must_change_password, Utc::now().to_rfc3339()],
             )
-            .map(|_| ())
-            .map_err(|error| format!("could not create administrator: {error}"))
+            .map_err(|error| format!("could not create administrator: {error}"))?;
+        mark_cloudflare_dirty(&transaction, "administrator membership changed")?;
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     pub fn admin_hash(&self, email: &str) -> DbResult<Option<(String, String, bool)>> {
@@ -616,6 +715,7 @@ CREATE INDEX IF NOT EXISTS presence_instance_idx ON presence(instance_id,last_se
                 .execute("DELETE FROM sessions WHERE principal_id=?1", [id])
                 .map_err(|error| error.to_string())?;
         }
+        mark_cloudflare_dirty(&transaction, "administrator membership changed")?;
         transaction.commit().map_err(|error| error.to_string())
     }
 
@@ -734,10 +834,16 @@ CREATE INDEX IF NOT EXISTS presence_instance_idx ON presence(instance_id,last_se
     }
 
     pub fn insert_access_grant(&self, grant: &AccessGrant, password_hash: &str) -> DbResult<()> {
-        self.connect()?.execute(
+        let mut connection = self.connect()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        transaction.execute(
             "INSERT INTO access_grants(id,instance_id,public_id,username,assigned_email,password_hash,enabled,expires_at,credential_revision,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(instance_id) DO UPDATE SET id=excluded.id,public_id=excluded.public_id,username=excluded.username,assigned_email=excluded.assigned_email,password_hash=excluded.password_hash,enabled=excluded.enabled,expires_at=excluded.expires_at,credential_revision=excluded.credential_revision,updated_at=excluded.updated_at",
             params![grant.id,grant.instance_id,grant.public_id,grant.username,grant.assigned_email,password_hash,grant.enabled,grant.expires_at,grant.credential_revision,grant.created_at,grant.updated_at],
-        ).map(|_| ()).map_err(|error| error.to_string())
+        ).map_err(|error| error.to_string())?;
+        mark_cloudflare_dirty(&transaction, "fellow assignment membership changed")?;
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     pub fn access_grant_by_public_id(
@@ -780,7 +886,125 @@ CREATE INDEX IF NOT EXISTS presence_instance_idx ON presence(instance_id,last_se
                 [instance_id],
             )
             .map_err(|error| error.to_string())?;
+        mark_cloudflare_dirty(&transaction, "fellow assignment membership changed")?;
         transaction.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn desired_cloudflare_emails(
+        &self,
+        now: i64,
+    ) -> DbResult<(BTreeSet<String>, BTreeSet<String>)> {
+        let connection = self.connect()?;
+        let mut administrators = BTreeSet::new();
+        {
+            let mut statement = connection
+                .prepare("SELECT lower(trim(email)) FROM admins WHERE active=1 ORDER BY email")
+                .map_err(|error| error.to_string())?;
+            for email in statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| error.to_string())?
+            {
+                let email = email.map_err(|error| error.to_string())?;
+                if !email.is_empty() {
+                    administrators.insert(email);
+                }
+            }
+        }
+        let mut fellows = administrators.clone();
+        {
+            let mut statement = connection
+                .prepare(
+                    "SELECT DISTINCT lower(trim(assigned_email)) FROM access_grants WHERE enabled=1 AND (expires_at IS NULL OR expires_at>?1) ORDER BY assigned_email",
+                )
+                .map_err(|error| error.to_string())?;
+            for email in statement
+                .query_map([now], |row| row.get::<_, String>(0))
+                .map_err(|error| error.to_string())?
+            {
+                let email = email.map_err(|error| error.to_string())?;
+                if !email.is_empty() {
+                    fellows.insert(email);
+                }
+            }
+        }
+        Ok((administrators, fellows))
+    }
+
+    pub fn configure_cloudflare_sync(&self, mode: &str, account_id: Option<&str>) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let enabled = mode != "disabled";
+        self.connect()?
+            .execute(
+                "UPDATE cloudflare_sync_state SET mode=?1,status=?2,pending=?3,reason='controller configuration changed',account_id=?4,next_attempt_at=NULL,updated_at=?5 WHERE id=1",
+                params![mode, if enabled { "pending" } else { "disabled" }, enabled, account_id, now],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn mark_cloudflare_sync_dirty(&self, reason: &str) -> DbResult<()> {
+        let connection = self.connect()?;
+        mark_cloudflare_dirty(&connection, reason)
+    }
+
+    pub fn cloudflare_sync_state(&self) -> DbResult<CloudflareSyncRecord> {
+        self.connect()?
+            .query_row(
+                "SELECT mode,status,pending,reason,attempt_count,next_attempt_at,last_attempt_at,last_success_at,last_observed_at,last_error,account_id,admin_application_id,admin_policy_id,admin_policy_kind,admin_structure_hash,fellow_application_id,fellow_policy_id,fellow_policy_kind,fellow_structure_hash,desired_admin_hash,desired_fellow_hash,applied_admin_hash,applied_fellow_hash,desired_admin_count,desired_fellow_count,last_backup_at,adopted_at,updated_at FROM cloudflare_sync_state WHERE id=1",
+                [],
+                cloudflare_sync_from_row,
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn begin_cloudflare_sync_attempt(&self) -> DbResult<()> {
+        self.connect()?
+            .execute(
+                "UPDATE cloudflare_sync_state SET status='syncing',attempt_count=attempt_count+1,last_attempt_at=?1,last_error=NULL,updated_at=?1 WHERE id=1",
+                [Utc::now().to_rfc3339()],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn record_cloudflare_observation(
+        &self,
+        observation: &CloudflareObservationRecord,
+        status: &str,
+        pending: bool,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.connect()?.execute(
+            "UPDATE cloudflare_sync_state SET status=?1,pending=?2,reason=CASE WHEN ?2 THEN 'observed policy differs from local desired membership' ELSE 'desired membership observed without writes' END,attempt_count=0,next_attempt_at=NULL,last_observed_at=?3,last_error=NULL,account_id=?4,admin_application_id=?5,admin_policy_id=?6,admin_policy_kind=?7,admin_structure_hash=COALESCE(admin_structure_hash,?8),fellow_application_id=?9,fellow_policy_id=?10,fellow_policy_kind=?11,fellow_structure_hash=COALESCE(fellow_structure_hash,?12),desired_admin_hash=?13,desired_fellow_hash=?14,desired_admin_count=?15,desired_fellow_count=?16,updated_at=?3 WHERE id=1",
+            params![status,pending,now,observation.account_id,observation.admin_application_id,observation.admin_policy_id,observation.admin_policy_kind,observation.admin_structure_hash,observation.fellow_application_id,observation.fellow_policy_id,observation.fellow_policy_kind,observation.fellow_structure_hash,observation.desired_admin_hash,observation.desired_fellow_hash,observation.desired_admin_count,observation.desired_fellow_count],
+        ).map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    pub fn record_cloudflare_sync_success(
+        &self,
+        observation: &CloudflareObservationRecord,
+        backed_up: bool,
+    ) -> DbResult<()> {
+        let now = Utc::now().to_rfc3339();
+        self.connect()?.execute(
+            "UPDATE cloudflare_sync_state SET status='synced',pending=0,reason='desired state applied',attempt_count=0,next_attempt_at=NULL,last_success_at=?1,last_observed_at=?1,last_error=NULL,account_id=?2,admin_application_id=?3,admin_policy_id=?4,admin_policy_kind=?5,admin_structure_hash=?6,fellow_application_id=?7,fellow_policy_id=?8,fellow_policy_kind=?9,fellow_structure_hash=?10,desired_admin_hash=?11,desired_fellow_hash=?12,applied_admin_hash=?11,applied_fellow_hash=?12,desired_admin_count=?13,desired_fellow_count=?14,last_backup_at=CASE WHEN ?15 THEN ?1 ELSE last_backup_at END,adopted_at=COALESCE(adopted_at,?1),updated_at=?1 WHERE id=1",
+            params![now,observation.account_id,observation.admin_application_id,observation.admin_policy_id,observation.admin_policy_kind,observation.admin_structure_hash,observation.fellow_application_id,observation.fellow_policy_id,observation.fellow_policy_kind,observation.fellow_structure_hash,observation.desired_admin_hash,observation.desired_fellow_hash,observation.desired_admin_count,observation.desired_fellow_count,backed_up],
+        ).map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    pub fn record_cloudflare_sync_failure(
+        &self,
+        status: &str,
+        message: &str,
+        next_attempt_at: Option<i64>,
+    ) -> DbResult<()> {
+        self.connect()?
+            .execute(
+                "UPDATE cloudflare_sync_state SET status=?1,pending=1,last_error=?2,next_attempt_at=?3,updated_at=?4 WHERE id=1",
+                params![status, message, next_attempt_at, Utc::now().to_rfc3339()],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     pub fn ensure_readiness(
@@ -1192,8 +1416,52 @@ CREATE INDEX IF NOT EXISTS presence_instance_idx ON presence(instance_id,last_se
                 .execute(statement, [instance_id])
                 .map_err(|error| error.to_string())?;
         }
+        mark_cloudflare_dirty(&transaction, "instance assignment state deleted")?;
         transaction.commit().map_err(|error| error.to_string())
     }
+}
+
+fn mark_cloudflare_dirty(connection: &Connection, reason: &str) -> DbResult<()> {
+    connection
+        .execute(
+            "UPDATE cloudflare_sync_state SET pending=CASE WHEN mode='disabled' THEN 0 ELSE 1 END,status=CASE WHEN mode='disabled' THEN 'disabled' ELSE 'pending' END,reason=?1,next_attempt_at=NULL,updated_at=?2 WHERE id=1",
+            params![reason, Utc::now().to_rfc3339()],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn cloudflare_sync_from_row(row: &Row<'_>) -> rusqlite::Result<CloudflareSyncRecord> {
+    Ok(CloudflareSyncRecord {
+        mode: row.get(0)?,
+        status: row.get(1)?,
+        pending: row.get(2)?,
+        reason: row.get(3)?,
+        attempt_count: row.get(4)?,
+        next_attempt_at: row.get(5)?,
+        last_attempt_at: row.get(6)?,
+        last_success_at: row.get(7)?,
+        last_observed_at: row.get(8)?,
+        last_error: row.get(9)?,
+        account_id: row.get(10)?,
+        admin_application_id: row.get(11)?,
+        admin_policy_id: row.get(12)?,
+        admin_policy_kind: row.get(13)?,
+        admin_structure_hash: row.get(14)?,
+        fellow_application_id: row.get(15)?,
+        fellow_policy_id: row.get(16)?,
+        fellow_policy_kind: row.get(17)?,
+        fellow_structure_hash: row.get(18)?,
+        desired_admin_hash: row.get(19)?,
+        desired_fellow_hash: row.get(20)?,
+        applied_admin_hash: row.get(21)?,
+        applied_fellow_hash: row.get(22)?,
+        desired_admin_count: row.get(23)?,
+        desired_fellow_count: row.get(24)?,
+        last_backup_at: row.get(25)?,
+        adopted_at: row.get(26)?,
+        updated_at: row.get(27)?,
+    })
 }
 
 fn policy_from_row(row: &Row<'_>) -> rusqlite::Result<InstancePolicy> {
@@ -1460,5 +1728,60 @@ mod tests {
             .update_readiness("vm-1", "assigned", true, true, true, Some("baseline-1"))
             .unwrap();
         assert!(readiness.finalized_at.is_some());
+    }
+
+    #[test]
+    fn cloudflare_membership_is_admin_union_active_unexpired_assignments() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = ControlDb::open(directory.path()).unwrap();
+        db.configure_cloudflare_sync("manage", Some("0123456789abcdef0123456789abcdef"))
+            .unwrap();
+        db.insert_admin(
+            "admin-1",
+            "Admin@Example.com",
+            "Administrator",
+            "unused",
+            false,
+        )
+        .unwrap();
+        let now = Utc::now().timestamp();
+        for (id, instance, email, enabled, expires_at) in [
+            ("grant-1", "vm-1", "Fellow@Example.com", true, None),
+            (
+                "grant-2",
+                "vm-2",
+                "expired@example.com",
+                true,
+                Some(now - 1),
+            ),
+            ("grant-3", "vm-3", "revoked@example.com", false, None),
+        ] {
+            let created = Utc::now().to_rfc3339();
+            db.insert_access_grant(
+                &AccessGrant {
+                    id: id.into(),
+                    instance_id: instance.into(),
+                    public_id: format!("public-{id}"),
+                    username: "fellow".into(),
+                    assigned_email: email.into(),
+                    enabled,
+                    expires_at,
+                    credential_revision: format!("revision-{id}"),
+                    created_at: created.clone(),
+                    updated_at: created,
+                },
+                "unused",
+            )
+            .unwrap();
+        }
+        let (admins, fellows) = db.desired_cloudflare_emails(now).unwrap();
+        assert_eq!(admins, BTreeSet::from(["admin@example.com".into()]));
+        assert_eq!(
+            fellows,
+            BTreeSet::from(["admin@example.com".into(), "fellow@example.com".into()])
+        );
+        let sync = db.cloudflare_sync_state().unwrap();
+        assert!(sync.pending);
+        assert_eq!(sync.status, "pending");
     }
 }

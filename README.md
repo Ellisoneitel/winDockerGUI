@@ -26,6 +26,7 @@ No Windows ISO, application package, VM disk, snapshot, credential, generated ce
 - Finalize only after package staging and browser RDP validation. Finalization creates a protected baseline, detaches provisioning media, leaves the VM stopped, and marks it Ready.
 - Block assignment before Ready unless an administrator supplies an explicit audited override reason.
 - Assign a VM to one Cloudflare-authenticated email, rotate or revoke its workspace credentials, and optionally set an expiration. Access is unlimited by default.
+- Reconcile active administrators and enabled/unexpired VM assignments into the two existing exact-email Cloudflare Access policies, with observe/manage modes, drift protection, retries, and pre-write backups.
 - See whether a tester has the workspace page open or an active browser desktop before performing a disruptive operation.
 - Configure Start, Stop, Restart, snapshot quota, clipboard availability, clipboard default, and an optional maximum continuous runtime. Automatic power-down defaults to Never.
 
@@ -46,6 +47,7 @@ Testers cannot upload files, select server media, view Windows credentials, chan
 
 - Cloudflare Tunnel publishes two hostnames without opening an inbound public port or creating a DNS record per VM.
 - Cloudflare Access is the outer identity layer. The origin independently validates the RS256 Access JWT issuer, audience, expiry, signature, and email.
+- The optional Cloudflare policy token is root-only, account-scoped to Access application/policy editing, absent from container environment values, and disabled by default.
 - Application sessions are HttpOnly, secure, CSRF-protected, and idle-independent. The selected Cloudflare Access session duration for this demo is one month.
 - Guacamole connection descriptions are encrypted, signed, and expire after 60 seconds. Guest RDP/VNC ports are not published on the host.
 - Each VM receives a private bridge and limited relay containers. A fail-closed host network guard permits public internet egress while denying the Linux host, Docker control networks, other VMs, LAN/private ranges, link-local networks, and reserved destinations.
@@ -79,6 +81,8 @@ These commands prepare configuration; only the final `docker compose up` command
    ```bash
    sudo ./deploy/bootstrap-private.sh
    ```
+
+   Cloudflare policy synchronization remains disabled. After the base demo works, follow [Cloudflare policy synchronization](docs/cloudflare-policy-sync.md) to install its separate scoped token and adopt the existing policies in observe mode first.
 
 4. Copy only the top-level `.iso` and `.msix` files from the operator staging directory. Existing destination files are never overwritten:
 
@@ -127,6 +131,7 @@ CI also builds and smoke-tests the packaged controller, exercises the network gu
 
 - [Architecture and state model](docs/architecture.md)
 - [Cloudflare demo setup](docs/cloudflare-demo.md)
+- [Cloudflare Access policy synchronization](docs/cloudflare-policy-sync.md)
 - [Server-demo deployment](docs/private-deployment.md)
 - [Security model](docs/security.md)
 - [Operations and recovery](docs/operations.md)
@@ -137,6 +142,6 @@ CI also builds and smoke-tests the packaged controller, exercises the network gu
 - One Linux/KVM server; no scheduler, clustering, or high availability.
 - One active tester is expected per VM.
 - Administrators have one equal role rather than granular RBAC.
-- Cloudflare email OTP and a fixed email list are used for the demo; organization SSO is a future identity-provider change.
+- Cloudflare email OTP and managed exact-email Allow policies are used for the demo; organization SSO is a future identity-provider change.
 - No tester file delivery, browser upload, direct RDP port, automated application installation, automated backups, or public inbound listener.
 - Presets, multi-host placement, trusted local certificates, and production disaster recovery remain future work.

@@ -458,6 +458,17 @@ input[type="range"] { height: 20px; min-height: 20px; padding: 0; border: 0; acc
 .media-table small, .account-list small { color: var(--muted); font-size: 9px; }
 .media-table code { overflow: hidden; color: var(--dim); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .account-list .button-row { margin-top: 0; }
+.cloudflare-sync-panel { margin-bottom: 13px; }
+.sync-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 15px; color: var(--muted); font-size: 10px; }
+.cloudflare-status { width: fit-content; display: inline-flex; align-items: center; gap: 6px; padding: 3px 7px; border: 1px solid var(--border-light); border-radius: 999px; color: var(--muted); font-size: 8px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.cloudflare-status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.cloudflare-status.synced { color: var(--green); border-color: rgba(57,202,135,.28); background: rgba(57,202,135,.07); }
+.cloudflare-status.pending, .cloudflare-status.syncing, .cloudflare-status.retrying, .cloudflare-status.observing { color: var(--blue); border-color: rgba(101,168,255,.25); background: rgba(101,168,255,.06); }
+.cloudflare-status.paused, .cloudflare-status.error { color: var(--red); border-color: rgba(239,102,113,.28); background: rgba(239,102,113,.07); }
+.cloudflare-status.manual { color: var(--yellow); border-color: rgba(243,186,91,.24); background: rgba(243,186,91,.055); }
+.cloudflare-preview-policy { margin-top: 13px; }
+.cloudflare-preview-policy > strong { font-size: 11px; }
+.cloudflare-preview-policy dd { max-width: 65%; overflow-wrap: anywhere; }
 .readiness-panel .detail-list dd { max-width: 55%; overflow-wrap: anywhere; }
 
 @media (max-width: 1050px) {

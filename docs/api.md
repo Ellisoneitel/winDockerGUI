@@ -79,7 +79,7 @@ The public ID normally comes from `/v/<public-id>`; it is not a credential by it
 
 | Method | Route | Purpose |
 |---|---|---|
-| `GET` | `/admin/instances` | Fleet envelopes containing instance, policy, readiness, presence, auto-stop, assignment, undo, and active job |
+| `GET` | `/admin/instances` | Fleet envelopes containing instance, policy, readiness, presence, auto-stop, assignment, edge-membership status, undo, and active job |
 | `POST` | `/admin/instances` | Enqueue instance creation from two media catalog IDs |
 | `GET` | `/admin/instances/:id` | Full instance envelope |
 | `PATCH` | `/admin/instances/:id` | Update supported instance settings; dispatcher ports remain private |
@@ -177,7 +177,7 @@ Assignment body:
 }
 ```
 
-`expiresAt=null` is unlimited. `overrideReason` is required when assigning outside Ready/Assigned and is audited. An override preserves the VM's real preparation state; successful later finalization changes it to Assigned if the grant remains active. The success response shows the generated password once and includes the stable URL for the newly rotated public ID.
+`expiresAt=null` is unlimited. `overrideReason` is required when assigning outside Ready/Assigned and is audited. An override preserves the VM's real preparation state; successful later finalization changes it to Assigned if the grant remains active. The success response shows the generated password once, includes the stable URL for the newly rotated public ID, and returns `cloudflareAccessStatus`. Do not distribute it until that value becomes `synced` in manage mode.
 
 ## Administrator: snapshots
 
@@ -231,9 +231,14 @@ Administrator RDP honors its requested clipboard value; tester RDP additionally 
 | `POST` | `/admin/admins` | Create equal administrator and show temporary password once |
 | `PATCH` | `/admin/admins/:id` | Activate/deactivate; cannot deactivate self or final active admin |
 | `POST` | `/admin/admins/:id/reset-password` | Rotate to one-time password, revoke sessions, force change |
+| `GET` | `/admin/cloudflare-sync` | Durable mode/status, desired counts, pinned IDs, observations, writes, backup time, and sanitized error |
+| `POST` | `/admin/cloudflare-sync/test` | Verify token and safely discover/preview both policies without writing |
+| `POST` | `/admin/cloudflare-sync/retry` | Mark pending and perform one immediate observe/reconcile attempt |
 | `GET` | `/admin/audit?instance_id=<id>&limit=<n>` | Recent logical audit events; default 200 |
 
-Creating the local administrator does not modify Cloudflare. Add the exact email to the administrator Access policy separately.
+Administrator objects include `cloudflareStatus`. In Manage mode, creating/activating/deactivating an account queues both managed policies; active administrators are included in the administrator policy and in VM access for support. In Disabled mode the status is `manual`, and in Observe mode it is `observing`.
+
+The test endpoint is always read-only. The retry endpoint writes only when the server was explicitly configured with `WINDOCKER_CF_SYNC_MODE=manage`; it remains read-only in Observe and returns a conflict in Disabled. All three endpoints require an administrator session, and both POST routes require CSRF and a completed first password change.
 
 ## Tester workspace
 

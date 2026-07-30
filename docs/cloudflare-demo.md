@@ -43,7 +43,7 @@ New Cloudflare accounts may default to Cloudflare's own identity provider rather
 
 Cloudflare sends PINs only to users who match an application's Access policy. The PIN is single-use and expires after ten minutes. If an approved user never receives it, verify the exact policy email and check whether an email-security scanner consumed or blocked mail from `noreply@notify.cloudflare.com`.
 
-## 3. Prepare fixed email lists
+## 3. Prepare the initial exact-email lists
 
 Maintain two explicit lists outside this repository:
 
@@ -60,7 +60,7 @@ TESTER_APP_EMAILS
 
 Do not use **Everyone**, **Emails ending in**, or **Login Methods: One-time PIN** as the sole Include selector. For this demo, use the Access **Emails** selector with individual full addresses. Cloudflare Access is deny-by-default; an address not present in the relevant Allow policy should not reach the origin.
 
-The Cloudflare tester list controls who can reach the tester application at all. WinDocker applies the narrower per-VM binding afterward. Adding someone to the Cloudflare list does not grant them a VM. Assigning a VM in WinDocker also does not update Cloudflare; add a new tester email to the fixed Cloudflare policy first.
+The Cloudflare tester list controls who can reach the tester application at all. WinDocker applies the narrower per-VM binding afterward, so policy membership alone never grants a VM. These lists seed the two policies before the optional API reconciler adopts them. Once manage mode is enabled, local active administrators and enabled/unexpired VM assignments become the source of truth and manual membership edits are treated as drift.
 
 ## 4. Create the administrator Access application
 
@@ -226,31 +226,32 @@ Cloudflare deliberately shows a generic “code sent” message even when policy
 
 To add a tester:
 
-1. Add the exact email to the tester Access Allow policy.
-2. Have them complete OTP once.
-3. In WinDocker, assign a Ready VM to the same exact email.
-4. Send its URL/username/password privately.
+1. In WinDocker, assign a Ready VM to the exact email they will use for Access.
+2. Save the one-time URL/username/password, but do not send it while edge status is Pending.
+3. Wait until the assignment displays Cloudflare Access **Synced**.
+4. Send the credentials privately and have the tester complete OTP once.
 
 To remove a tester:
 
-1. Revoke or rotate the VM assignment in WinDocker immediately.
-2. Remove the email from the tester Access policy if they should reach no other demo workspace.
-3. Revoke their Access session from Cloudflare if immediate edge-session invalidation is required.
+1. Revoke or rotate the VM assignment in WinDocker. Local login and current local sessions are denied immediately.
+2. Confirm the pending Cloudflare removal becomes **Synced**.
+3. If immediate Access-cookie invalidation is required, revoke their Access session separately in Cloudflare; this demo does not automate session revocation.
 
-Application assignment revocation and Cloudflare policy removal protect different scopes; perform both when offboarding someone entirely.
+When synchronization is disabled, membership is Manual and the operator must maintain the policy separately. See [Cloudflare Access policy synchronization](cloudflare-policy-sync.md).
 
 ## 12. Add another administrator later
 
-1. Add the exact address to the administrator Access policy.
-2. Add it to the tester Access policy if support access is required.
-3. From WinDocker's Administrators page, create the same email and send the one-time local password privately.
+1. From WinDocker's Administrators page, create the exact email and save the one-time local password.
+2. Wait for both managed policy memberships to display **Synced**. Active administrators are always included in the VM-access policy for audited support access.
+3. Send the temporary password privately.
 4. Require the new administrator to complete OTP and change the local password.
 
-Removing an administrator requires deactivation in WinDocker and removal from both Access policies. WinDocker refuses to deactivate the last active local administrator.
+Deactivating an administrator immediately prevents local login and queues removal from both policies. WinDocker refuses to deactivate the last active local administrator. Cloudflare session revocation remains a separate explicit incident-response action.
 
 ## 13. Token and audience recovery
 
 - Tunnel token exposed: rotate the tunnel token in Cloudflare, update `CLOUDFLARE_TUNNEL_TOKEN` in `deploy/.env`, and recreate only `cloudflared`.
+- Access policy API token exposed: disable policy synchronization, revoke the token in Cloudflare, install a replacement with `deploy/install-cloudflare-policy-token.sh` in observe mode, and recreate only the controller.
 - Tunnel recreated: its token and published application routes must be updated; Access applications can remain if hostnames remain identical.
 - Access application recreated: its audience tag changes. Update the matching `WINDOCKER_CF_*_AUD` and recreate only the controller.
 - Team name changed: update `WINDOCKER_CF_TEAM_DOMAIN`; otherwise issuer/JWKS validation fails.

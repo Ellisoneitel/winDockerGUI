@@ -15,7 +15,7 @@ failed=0
 ready() { printf '[ready] %s\n' "$*"; }
 blocked() { printf '[blocked] %s\n' "$*" >&2; failed=1; }
 
-for command in docker findmnt realpath df awk find grep ss ip python3; do
+for command in docker findmnt realpath df awk find grep ss ip python3 stat; do
   if command -v "$command" >/dev/null; then ready "$command is available"; else blocked "$command is required"; fi
 done
 if (( failed )); then
@@ -43,6 +43,33 @@ if [[ "${WINDOCKER_CF_TEAM_DOMAIN:-}" =~ ^https://[A-Za-z0-9-]+\.cloudflareacces
   ready "Cloudflare team domain has the expected HTTPS form"
 else
   blocked "WINDOCKER_CF_TEAM_DOMAIN must be an https://<team>.cloudflareaccess.com URL"
+fi
+
+CF_SYNC_MODE="${WINDOCKER_CF_SYNC_MODE:-disabled}"
+if [[ "$CF_SYNC_MODE" == "disabled" || "$CF_SYNC_MODE" == "observe" || "$CF_SYNC_MODE" == "manage" ]]; then
+  ready "Cloudflare policy synchronization mode is valid: $CF_SYNC_MODE"
+else
+  blocked "WINDOCKER_CF_SYNC_MODE must be disabled, observe, or manage"
+fi
+if [[ "$CF_SYNC_MODE" == "observe" || "$CF_SYNC_MODE" == "manage" ]]; then
+  if [[ "${WINDOCKER_CF_ACCOUNT_ID:-}" =~ ^[[:xdigit:]]{32}$ ]]; then
+    ready "Cloudflare Account ID is configured"
+  else
+    blocked "WINDOCKER_CF_ACCOUNT_ID must be the 32-character account ID"
+  fi
+  CF_TOKEN_FILE="${WINDOCKER_DATA_ROOT:-/var/lib/windocker-v21-demo}/secrets/cloudflare-access-policy-token"
+  if [[ -f "$CF_TOKEN_FILE" && ! -L "$CF_TOKEN_FILE" ]]; then
+    ready "Cloudflare policy token file exists as a regular file"
+    token_mode="$(stat -c '%a' "$CF_TOKEN_FILE")"
+    token_uid="$(stat -c '%u' "$CF_TOKEN_FILE")"
+    if [[ "$token_mode" == "600" && "$token_uid" == "0" ]]; then
+      ready "Cloudflare policy token is root-owned with mode 0600"
+    else
+      blocked "Cloudflare policy token must be root-owned with mode 0600"
+    fi
+  else
+    blocked "Cloudflare policy token is missing; run install-cloudflare-policy-token.sh"
+  fi
 fi
 
 if [[ -d "${WINDOCKER_DATA_ROOT:-}/instances" ]]; then ready "instance data directory exists"; else blocked "instance data directory is missing"; fi

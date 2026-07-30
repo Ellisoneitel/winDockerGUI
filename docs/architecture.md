@@ -49,7 +49,7 @@ The browser desktop is RDP through Apache Guacamole. The controller creates a si
 
 | Component | Responsibility | Network reachability |
 |---|---|---|
-| `controller` | Identity binding, authorization, media catalog, VM config, jobs, readiness, credentials, snapshots, presence, audit | Internal control network, filtered Docker API, Cloudflare JWKS egress |
+| `controller` | Identity binding, authorization, media catalog, VM config, jobs, readiness, credentials, snapshots, presence, audit, optional Access-policy reconciliation | Internal control network, filtered Docker API, Cloudflare JWKS/API egress |
 | `ingress` | Hostname routing, local fallback TLS, WebSocket proxying | Tunnel edge, local `10.0.0.148:8443`, read-only Docker discovery proxy |
 | `cloudflared` | Outbound tunnel to Cloudflare | Edge egress only |
 | `guacamole` | Browser client and short-lived JSON connection exchange | Control and stream networks |
@@ -67,7 +67,11 @@ The controller data root and the host path presented to Docker must be identical
 ```text
 /var/lib/windocker-v21-demo/
   control.sqlite3              users, sessions, policy, readiness, jobs, audit
+                               and durable Cloudflare sync/adoption state
   media-index.json             derived read-only catalog metadata
+  secrets/
+    cloudflare-access-policy-token  optional root-only API token
+  cloudflare-policy-backups/   root-only pre-write JSON policy bodies
   instances/
     <instance-uuid>/
       instance.json            versioned VM configuration
@@ -109,6 +113,16 @@ Operation policy        role, VM state, readiness, quota, clipboard, presence
 The two public hostnames use different Access application audience tags. A token issued for the tester surface is invalid on the administrator surface. Local fallback requests are accepted only from configured LAN CIDRs and expose the administrator surface only.
 
 The initial administrator is created from environment values and must replace the temporary password. More administrators may be added; they are equal in this demo. The database prevents deactivating the last active administrator.
+
+When Cloudflare reconciliation is in Manage mode, local membership is the source of truth:
+
+```text
+active administrators --------------------> administrator Access policy
+        |
+        +-- union enabled assignments ----> VM-access Access policy
+```
+
+Mutations mark durable work Pending in the same transaction. A single serialized worker discovers/pins existing applications and policies, validates safe exact-email shape, backs up both policies, applies fellow membership before administrator membership, and verifies by rereading. Observe mode runs the same discovery/validation without writes. Structural drift pauses automatic ownership rather than guessing.
 
 ## Provisioning and readiness
 

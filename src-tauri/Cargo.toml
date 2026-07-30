@@ -1,6 +1,6 @@
 [package]
 name = "windocker-gui"
-version = "2.1.0"
+version = "2.2.0"
 description = "A Linux control plane and local GUI for reproducible Dockur Windows instances"
 authors = ["WinDocker GUI contributors"]
 edition = "2021"

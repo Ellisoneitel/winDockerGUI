@@ -1,6 +1,6 @@
 # Server-demo deployment
 
-This procedure deploys the standalone `v2.1-server-demo` branch to one headless Linux host. It is intentionally split into review gates. Nothing in bootstrap, media staging, or preflight starts a container.
+This procedure deploys the standalone `v2.2-cloudflare-policy-sync` branch to one headless Linux host. It is intentionally split into review gates. Nothing in bootstrap, token installation, media staging, or preflight starts a container.
 
 Public access uses an outbound Cloudflare Tunnel. The only host-published port is the administrator-only LAN fallback at `10.0.0.148:8443`. The Compose project and every fixed resource name are scoped to `windocker-v21-server-demo` / `windocker-v21-demo-*` so unrelated containers are not selected by normal lifecycle commands.
 
@@ -36,13 +36,13 @@ Stop if any item conflicts. Change the branch configuration deliberately and rer
 From a directory that is not an existing runtime data root:
 
 ```bash
-git clone --branch v2.1-server-demo --single-branch https://github.com/Ellisoneitel/winDockerGUI.git windocker-v21-server-demo
+git clone --branch v2.2-cloudflare-policy-sync --single-branch https://github.com/Ellisoneitel/winDockerGUI.git windocker-v21-server-demo
 cd windocker-v21-server-demo
 git status --short
 git rev-parse --abbrev-ref HEAD
 ```
 
-The status should be empty and the branch should be exactly `v2.1-server-demo`. Do not place ISO/package files inside the repository.
+The status should be empty and the branch should be exactly `v2.2-cloudflare-policy-sync`. Do not place ISO/package files inside the repository.
 
 ## Gate 2: Cloudflare configuration
 
@@ -51,6 +51,8 @@ Complete [Cloudflare demo setup](cloudflare-demo.md) before running bootstrap. I
 - the remotely managed tunnel token;
 - the audience tag for the administrator Access application;
 - the audience tag for the tester Access application.
+
+Cloudflare policy synchronization uses a different, narrowly scoped Account API token. Leave it disabled during the initial stack deployment; install and adopt it only at Gate 10.
 
 It also creates only two public hostnames, once:
 
@@ -102,6 +104,8 @@ The script prompts for:
 
 It generates separate controller and Guacamole secrets, creates NVMe directories, creates a one-year self-signed certificate for `10.0.0.148`, and writes `deploy/.env` with mode `0600`. It refuses to replace an existing environment or certificate. It does not invoke Docker.
 
+The bootstrap writes `WINDOCKER_CF_SYNC_MODE='disabled'` and does not request or store a Cloudflare policy API token.
+
 Review only non-secret keys without printing values:
 
 ```bash
@@ -151,6 +155,7 @@ It checks:
 - all six planned Docker subnets are unused;
 - no fixed demo container name exists;
 - the complete Compose model renders with current values.
+- when policy synchronization is observe/manage, the Account ID and root-owned mode-`0600` policy token are valid locally.
 
 The last line must be `Preflight passed. Nothing was changed and no container was started.` Resolve every Blocked result rather than bypassing it.
 
@@ -238,6 +243,12 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --no-deps --f
 
 Retain `WINDOCKER_BOOTSTRAP_EMAIL` if desired; with an existing database it does not recreate the user. Never remove/rotate `WINDOCKER_MASTER_KEY` or `GUACAMOLE_JSON_SECRET` during this cleanup.
 
+## Gate 10.5: adopt Cloudflare policies
+
+Complete [Cloudflare Access policy synchronization](cloudflare-policy-sync.md). Install the least-privilege token in `observe` mode, run preflight, recreate only the controller, and use **Test without writes**. Ensure every existing Cloudflare email is represented by an active local administrator or enabled assignment before enabling `manage`.
+
+Do not proceed to coworker credentials until the admin page reports **Synced**. The first manage pass writes protected copies of both original policies below the NVMe data root.
+
 ## Gate 11: first acceptance VM
 
 Use one disposable test VM before a coworker demo:
@@ -250,7 +261,7 @@ Use one disposable test VM before a coworker demo:
 6. Enable RDP and confirm administrator browser RDP automatic sign-in.
 7. Finalize; verify a protected baseline exists, media shows Detached, status is Ready, and VM is Stopped.
 8. Assign it to a test email with unlimited expiration.
-9. Verify a different approved Access email cannot use the VM credentials.
+9. Wait for Cloudflare Access status to become Synced, then verify a different approved Access email cannot use the VM credentials.
 10. Verify the assigned email can log in but the VM remains stopped.
 11. Exercise Start, browser desktop, clipboard off/on reconnect, Restart, Stop, save snapshot with both restart choices, rename/copy ID, restore, Undo, and protected-baseline restore.
 12. Confirm administrator presence indicators and disruptive-operation acknowledgement.

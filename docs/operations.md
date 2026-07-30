@@ -4,7 +4,7 @@
 
 Before every deployment or upgrade:
 
-- use the `v2.1-server-demo` branch and its `deploy/.env`;
+- use the `v2.2-cloudflare-policy-sync` branch and its `deploy/.env`;
 - confirm no unrelated container/network uses a `windocker-v21-demo-*` name or `172.30.21.0/24` through `172.30.26.0/24`;
 - keep data and media on NVMe, never mergerfs;
 - keep at least 100 GB free beyond the current operation's estimated need;
@@ -91,11 +91,12 @@ Create a tester assignment only after Ready:
 2. leave expiration empty for unlimited demo access or set an explicit Unix expiry through the API/UI;
 3. optionally customize the workspace username;
 4. copy the generated URL, username, and password immediately;
-5. send credentials through a private channel separate from broad documentation.
+5. wait for Cloudflare Access status to become Synced;
+6. send credentials through a private channel separate from broad documentation.
 
 The workspace URL is `https://vms.ellisoneitel.com/v/<public-id>`. No DNS record or Cloudflare application is created for an individual VM because every workspace is a path under the one tester hostname.
 
-Rotation creates a new public ID and password and revokes current tester application sessions. Revocation removes the assignment and returns the readiness state from Assigned to Ready. Personal snapshots remain tied to the VM's stable workspace identity.
+Rotation creates a new public ID and password and revokes current tester application sessions. In manage mode it also queues exact-email edge membership. Revocation denies local access immediately, queues edge removal, and returns readiness from Assigned to Ready. It does not revoke a Cloudflare Access cookie; use Cloudflare's session controls separately when incident response requires immediate outer-session invalidation. Personal snapshots remain tied to the VM's stable workspace identity.
 
 An administrator can open a tester link with the assigned workspace credentials even when the Cloudflare email differs; the controller records the administrator override. Ordinary testers must exactly match the assigned email.
 
@@ -142,9 +143,11 @@ If a job reports uncertain integrity, keep the VM stopped. Review the job, live 
 
 ## Administrator management
 
-The bootstrap account can create additional administrators by email and display name. A generated temporary password appears once; the new administrator must pass Cloudflare Access for the administrator hostname and change that password on first login.
+The bootstrap account can create additional administrators by email and display name. A generated temporary password appears once. In manage mode, the active account is queued into both existing Access policies; wait for Synced before sharing the password. The new administrator must then pass Cloudflare Access and change the password on first login.
 
-Administrators are peers. Deactivation immediately prevents new login and the database refuses to deactivate the last active administrator. Password reset generates a new temporary password, revokes that administrator's sessions, and requires a change on next login.
+Administrators are peers. Deactivation immediately prevents local login, revokes local sessions, and queues removal from both Access policies; the database refuses to deactivate the last active administrator. Password reset generates a new temporary password, revokes that administrator's sessions, and requires a change on next login.
+
+The Administrators page shows policy mode/state, desired counts, pinned application IDs, last observation/write/backup, and sanitized errors. **Test without writes** performs read-only discovery. **Retry now** bypasses the current backoff once. Paused structural drift must be understood and corrected; do not edit the SQLite sync record to force adoption.
 
 For the demo, keep one bootstrap administrator plus only the smallest necessary support list.
 
@@ -205,6 +208,7 @@ Do not print `deploy/.env` or inspect container environments in shared terminals
 - Lost master key: existing Windows disks remain, but encrypted Windows credentials cannot be decrypted. Automatic login requires recovery/re-enrollment.
 - Lost Guacamole key: generate a new 16-byte hex key and update controller and Guacamole together; current browser desktop exchanges become invalid.
 - Exposed tunnel token: rotate it in Cloudflare and replace `CLOUDFLARE_TUNNEL_TOKEN`, then recreate only cloudflared.
+- Exposed Access policy token: set sync mode Disabled, revoke the token in Cloudflare, reinstall a replacement in Observe mode, test discovery, and only then return to Manage.
 - Cloudflare key rotation: the controller fetches the remote JWKS and supports the advertised current/previous keys; investigate outbound DNS/HTTPS if validation refresh fails.
 
 ## Backup status

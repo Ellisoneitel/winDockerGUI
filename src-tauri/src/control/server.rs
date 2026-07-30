@@ -4,6 +4,10 @@ use super::{
         RequestIdentity, RequestSurface,
     },
     auth::{self, AuthService, RawSession, SESSION_COOKIE},
+    cloudflare::{
+        CloudflareSyncConfig, CloudflareSyncMode, CloudflareSyncOverview, CloudflareSyncPreview,
+        CloudflareSyncService,
+    },
     db::{
         AccessGrant, AdminAccount, AuditEvent, ControlDb, InstancePolicy, InstanceReadiness,
         JobRecord, PresenceRecord, Principal, PrincipalRole, RestoreRecord, SnapshotRecord,
@@ -64,6 +68,7 @@ struct ServerState {
     fellow_public_base: String,
     require_network_guard: bool,
     login_throttle: LoginThrottle,
+    cloudflare: CloudflareSyncService,
 }
 
 #[derive(Clone, Default)]
@@ -94,6 +99,7 @@ struct Config {
     guacamole_fellow_public: String,
     guacamole_local_public: String,
     access: AccessConfig,
+    cloudflare: CloudflareSyncConfig,
 }
 
 #[derive(Debug, Serialize)]
@@ -205,6 +211,11 @@ pub async fn run() -> Result<(), String> {
         &config.guacamole_secret,
     )?;
     let access = AccessVerifier::new(config.access.clone())?;
+    let cloudflare = CloudflareSyncService::new(
+        db.clone(),
+        config.cloudflare.clone(),
+        config.data_root.clone(),
+    )?;
     let media = MediaCatalog::new(config.media_root.clone(), &config.data_root)?;
     let jobs = JobManager::new(
         db.clone(),
@@ -224,10 +235,12 @@ pub async fn run() -> Result<(), String> {
         fellow_public_base: config.fellow_public_base.clone(),
         require_network_guard: config.require_network_guard,
         login_throttle: LoginThrottle::default(),
+        cloudflare: cloudflare.clone(),
     };
     reconcile(&state)?;
     tokio::spawn(auto_stop_monitor(state.clone()));
     tokio::spawn(network_guard_monitor(state.clone()));
+    tokio::spawn(cloudflare.monitor());
 
     let api = api_router(state.clone());
     let index = config.web_root.join("index.html");
@@ -327,6 +340,15 @@ fn api_router(state: ServerState) -> Router<ServerState> {
             post(admin_reset_password),
         )
         .route("/admin/health", get(admin_health))
+        .route("/admin/cloudflare-sync", get(admin_cloudflare_sync))
+        .route(
+            "/admin/cloudflare-sync/test",
+            post(admin_cloudflare_sync_test),
+        )
+        .route(
+            "/admin/cloudflare-sync/retry",
+            post(admin_cloudflare_sync_retry),
+        )
         .route("/admin/audit", get(admin_audit))
         .route("/fellow/workspace", get(fellow_workspace))
         .route("/fellow/lifecycle/:action", post(fellow_lifecycle))
@@ -392,8 +414,8 @@ impl Config {
                 .unwrap_or_else(|_| "https://ellisoneitel.cloudflareaccess.com".into()),
             admin_audience: env::var("WINDOCKER_CF_ADMIN_AUD").unwrap_or_default(),
             fellow_audience: env::var("WINDOCKER_CF_FELLOW_AUD").unwrap_or_default(),
-            admin_host,
-            fellow_host,
+            admin_host: admin_host.clone(),
+            fellow_host: fellow_host.clone(),
             local_admin_host,
             trusted_proxies: parse_networks(
                 &env::var("WINDOCKER_TRUSTED_PROXY_CIDRS")
@@ -405,6 +427,35 @@ impl Config {
                 "WINDOCKER_LAN_CIDRS",
             )?,
         };
+        let cloudflare_mode = CloudflareSyncMode::parse(
+            &env::var("WINDOCKER_CF_SYNC_MODE").unwrap_or_else(|_| "disabled".into()),
+        )?;
+        let cloudflare_interval = env::var("WINDOCKER_CF_SYNC_INTERVAL_SECONDS")
+            .unwrap_or_else(|_| "60".into())
+            .parse::<u64>()
+            .map_err(|_| "WINDOCKER_CF_SYNC_INTERVAL_SECONDS must be an integer".to_string())?;
+        if !(30..=3600).contains(&cloudflare_interval) {
+            return Err("WINDOCKER_CF_SYNC_INTERVAL_SECONDS must be between 30 and 3600".into());
+        }
+        let account_id = env::var("WINDOCKER_CF_ACCOUNT_ID")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let cloudflare = CloudflareSyncConfig::production(
+            cloudflare_mode,
+            account_id,
+            PathBuf::from(env::var("WINDOCKER_CF_API_TOKEN_FILE").unwrap_or_else(|_| {
+                data_root
+                    .join("secrets/cloudflare-access-policy-token")
+                    .to_string_lossy()
+                    .into_owned()
+            })),
+            admin_host,
+            fellow_host,
+            access.admin_audience.clone(),
+            access.fellow_audience.clone(),
+            Duration::from_secs(cloudflare_interval),
+        );
         Ok(Self {
             listen,
             instances_root: PathBuf::from(
@@ -433,6 +484,7 @@ impl Config {
             master_key,
             guacamole_secret,
             access,
+            cloudflare,
         })
     }
 }
@@ -509,6 +561,7 @@ struct AdminHealthResponse {
     kvm: bool,
     network_guard: NetworkGuardStatus,
     media_root: String,
+    cloudflare_sync: CloudflareSyncOverview,
 }
 
 #[derive(Debug, Serialize)]
@@ -522,6 +575,7 @@ struct AdminInstance {
     access: Option<AccessGrant>,
     undo: Option<RestoreRecord>,
     active_job: Option<JobRecord>,
+    cloudflare_access_status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -596,7 +650,7 @@ struct ReauthenticateRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OneTimePasswordResponse {
-    account: AdminAccount,
+    account: AdminAccountResponse,
     temporary_password: String,
     shown_once: bool,
 }
@@ -647,6 +701,15 @@ struct AccessSecretResponse {
     password: String,
     workspace_url: String,
     shown_once: bool,
+    cloudflare_access_status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminAccountResponse {
+    #[serde(flatten)]
+    account: AdminAccount,
+    cloudflare_status: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -825,7 +888,68 @@ async fn admin_health(
         kvm: host.kvm_available,
         network_guard: guard,
         media_root: state.media.root().to_string_lossy().into_owned(),
+        cloudflare_sync: state.cloudflare.overview().map_err(ApiError::internal)?,
     }))
+}
+
+async fn admin_cloudflare_sync(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<CloudflareSyncOverview>> {
+    require_principal(&state, &headers, Some(PrincipalRole::Admin), false)?;
+    Ok(Json(
+        state.cloudflare.overview().map_err(ApiError::internal)?,
+    ))
+}
+
+async fn admin_cloudflare_sync_test(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<CloudflareSyncPreview>> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    let preview = state
+        .cloudflare
+        .test_connection()
+        .await
+        .map_err(ApiError::conflict)?;
+    state
+        .db
+        .audit(
+            "admin",
+            &principal.principal_id,
+            None,
+            "cloudflare.test",
+            "success",
+            "Cloudflare Access discovery and policy safety validation completed without writes",
+            None,
+        )
+        .map_err(ApiError::internal)?;
+    Ok(Json(preview))
+}
+
+async fn admin_cloudflare_sync_retry(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<CloudflareSyncOverview>> {
+    let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
+    let overview = state
+        .cloudflare
+        .reconcile_now()
+        .await
+        .map_err(ApiError::conflict)?;
+    state
+        .db
+        .audit(
+            "admin",
+            &principal.principal_id,
+            None,
+            "cloudflare.retry",
+            "success",
+            "administrator requested an immediate Cloudflare Access reconciliation",
+            None,
+        )
+        .map_err(ApiError::internal)?;
+    Ok(Json(overview))
 }
 
 async fn setup_status(State(state): State<ServerState>) -> ApiResult<Json<SetupResponse>> {
@@ -1113,6 +1237,16 @@ fn admin_instance_envelope(
         .map_err(ApiError::internal)?;
     let auto_stop = auto_stop_status(&instance, &policy);
     let package_staged = instance.config.payload.kind == PayloadKind::File;
+    let access = state
+        .db
+        .access_grant_for_instance(&instance.config.id)
+        .map_err(ApiError::internal)?;
+    let cloudflare_membership_required = access.as_ref().is_some_and(|grant| {
+        grant.enabled
+            && grant
+                .expires_at
+                .is_none_or(|expires_at| expires_at > Utc::now().timestamp())
+    });
     Ok(AdminInstance {
         policy,
         readiness: state
@@ -1124,10 +1258,7 @@ fn admin_instance_envelope(
             .list_presence(&instance.config.id)
             .map_err(ApiError::internal)?,
         auto_stop,
-        access: state
-            .db
-            .access_grant_for_instance(&instance.config.id)
-            .map_err(ApiError::internal)?,
+        access,
         undo: state
             .db
             .latest_undo(
@@ -1140,6 +1271,9 @@ fn admin_instance_envelope(
             .db
             .active_job_for_instance(&instance.config.id, "admin", &principal.principal_id)
             .map_err(ApiError::internal)?,
+        cloudflare_access_status: state
+            .cloudflare
+            .membership_status(cloudflare_membership_required),
         instance,
     })
 }
@@ -1390,6 +1524,7 @@ async fn admin_rotate_access(
         .db
         .insert_access_grant(&grant, &password_hash)
         .map_err(ApiError::internal)?;
+    state.cloudflare.wake();
     state
         .db
         .audit(
@@ -1410,6 +1545,7 @@ async fn admin_rotate_access(
         grant,
         password,
         shown_once: true,
+        cloudflare_access_status: state.cloudflare.membership_status(true),
     });
     if !assignment_overridden {
         state
@@ -1437,6 +1573,7 @@ async fn admin_revoke_access(
         .db
         .revoke_access_grant(&id)
         .map_err(ApiError::internal)?;
+    state.cloudflare.wake();
     if let Some(instance) = engine::list_instances(&state.instances_root)
         .map_err(app_error)?
         .into_iter()
@@ -1837,9 +1974,17 @@ async fn admin_rescan_media(
 async fn admin_accounts(
     State(state): State<ServerState>,
     headers: HeaderMap,
-) -> ApiResult<Json<Vec<AdminAccount>>> {
+) -> ApiResult<Json<Vec<AdminAccountResponse>>> {
     require_principal(&state, &headers, Some(PrincipalRole::Admin), false)?;
-    Ok(Json(state.db.list_admins().map_err(ApiError::internal)?))
+    Ok(Json(
+        state
+            .db
+            .list_admins()
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .map(|account| admin_account_response(&state, account))
+            .collect(),
+    ))
 }
 
 async fn admin_create_account(
@@ -1866,6 +2011,7 @@ async fn admin_create_account(
         .db
         .insert_admin(&id, &email, display_name, &hash, true)
         .map_err(ApiError::bad_request)?;
+    state.cloudflare.wake();
     let account = state
         .db
         .admin_by_id(&id)
@@ -1879,14 +2025,14 @@ async fn admin_create_account(
             None,
             "admin.create",
             "success",
-            &format!("administrator {email} created; Cloudflare policy must be updated manually"),
+            &format!("administrator {email} created; Cloudflare Access synchronization queued"),
             None,
         )
         .map_err(ApiError::internal)?;
     Ok((
         StatusCode::CREATED,
         Json(OneTimePasswordResponse {
-            account,
+            account: admin_account_response(&state, account),
             temporary_password,
             shown_once: true,
         }),
@@ -1898,7 +2044,7 @@ async fn admin_update_account(
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<AdminAccountUpdateRequest>,
-) -> ApiResult<Json<AdminAccount>> {
+) -> ApiResult<Json<AdminAccountResponse>> {
     let principal = require_principal(&state, &headers, Some(PrincipalRole::Admin), true)?;
     if id == principal.principal_id && !body.active {
         return Err(ApiError::conflict("you cannot deactivate your own account"));
@@ -1907,6 +2053,7 @@ async fn admin_update_account(
         .db
         .set_admin_active(&id, body.active)
         .map_err(ApiError::conflict)?;
+    state.cloudflare.wake();
     let account = state
         .db
         .admin_by_id(&id)
@@ -1924,7 +2071,7 @@ async fn admin_update_account(
             None,
         )
         .map_err(ApiError::internal)?;
-    Ok(Json(account))
+    Ok(Json(admin_account_response(&state, account)))
 }
 
 async fn admin_reset_password(
@@ -1960,10 +2107,18 @@ async fn admin_reset_password(
         )
         .map_err(ApiError::internal)?;
     Ok(Json(OneTimePasswordResponse {
-        account,
+        account: admin_account_response(&state, account),
         temporary_password,
         shown_once: true,
     }))
+}
+
+fn admin_account_response(state: &ServerState, account: AdminAccount) -> AdminAccountResponse {
+    let cloudflare_status = state.cloudflare.membership_status(account.active);
+    AdminAccountResponse {
+        account,
+        cloudflare_status,
+    }
 }
 
 async fn admin_audit(

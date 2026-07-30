@@ -102,8 +102,8 @@ fi
 
 MASTER_KEY="$(openssl rand -base64 32 | tr -d '\n')"
 JSON_SECRET="$(openssl rand -hex 16)"
-mkdir -p "$ROOT/certs" "$DATA_ROOT/instances" "$MEDIA_ROOT"
-chmod 0700 "$DATA_ROOT" "$DATA_ROOT/instances" "$MEDIA_ROOT"
+mkdir -p "$ROOT/certs" "$DATA_ROOT/instances" "$DATA_ROOT/secrets" "$MEDIA_ROOT"
+chmod 0700 "$DATA_ROOT" "$DATA_ROOT/instances" "$DATA_ROOT/secrets" "$MEDIA_ROOT"
 openssl req -x509 -newkey rsa:3072 -sha256 -days 365 -nodes \
   -keyout "$ROOT/certs/private.key" -out "$ROOT/certs/private.crt" \
   -subj "/CN=$LOCAL_HOST" -addext "subjectAltName=IP:$LOCAL_HOST"
@@ -125,6 +125,9 @@ dotenv_quote() {
   printf 'WINDOCKER_CF_TEAM_DOMAIN=%s\n' "$(dotenv_quote "$TEAM_DOMAIN")"
   printf 'WINDOCKER_CF_ADMIN_AUD=%s\n' "$(dotenv_quote "$ADMIN_AUD")"
   printf 'WINDOCKER_CF_FELLOW_AUD=%s\n' "$(dotenv_quote "$FELLOW_AUD")"
+  echo "WINDOCKER_CF_SYNC_MODE='disabled'"
+  echo "WINDOCKER_CF_ACCOUNT_ID=''"
+  echo "WINDOCKER_CF_SYNC_INTERVAL_SECONDS='60'"
   printf 'CLOUDFLARE_TUNNEL_TOKEN=%s\n' "$(dotenv_quote "$TUNNEL_TOKEN")"
   printf 'WINDOCKER_BOOTSTRAP_EMAIL=%s\n' "$(dotenv_quote "$ADMIN_EMAIL")"
   printf 'WINDOCKER_BOOTSTRAP_DISPLAY_NAME=%s\n' "$(dotenv_quote "$ADMIN_DISPLAY")"
@@ -143,3 +146,4 @@ echo "Stage the ISO and .msix with:"
 echo "  sudo $ROOT/stage-media.sh /home/ellisoneitel/docs $MEDIA_ROOT"
 echo "Then run the read-only preflight:"
 echo "  sudo $ROOT/preflight-server-demo.sh"
+echo "Cloudflare policy automation remains disabled until its separate scoped token is installed."

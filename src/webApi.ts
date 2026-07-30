@@ -81,6 +81,59 @@ export interface AdminAccount {
   mustChangePassword: boolean;
   createdAt: string;
   lastLoginAt?: string;
+  cloudflareStatus: CloudflareMembershipStatus;
+}
+
+export type CloudflareMembershipStatus = "not-required" | "disabled" | "manual" | "observing" | "synced" | "pending" | "syncing" | "retrying" | "paused" | "error";
+
+export interface CloudflarePolicyPreview {
+  applicationName: string;
+  hostname: string;
+  applicationId: string;
+  policyId: string;
+  policyKind: "application" | "reusable";
+  currentName: string;
+  proposedName: string;
+  currentEmails: string[];
+  desiredEmails: string[];
+  additions: string[];
+  removals: string[];
+}
+
+export interface CloudflareSyncPreview {
+  safeToManage: boolean;
+  warnings: string[];
+  admin: CloudflarePolicyPreview;
+  fellow: CloudflarePolicyPreview;
+}
+
+export interface CloudflareSyncOverview {
+  mode: "disabled" | "observe" | "manage";
+  status: "disabled" | "pending" | "syncing" | "observing" | "synced" | "retrying" | "paused" | "error";
+  pending: boolean;
+  reason: string;
+  attemptCount: number;
+  nextAttemptAt?: number | null;
+  lastAttemptAt?: string | null;
+  lastSuccessAt?: string | null;
+  lastObservedAt?: string | null;
+  lastError?: string | null;
+  accountId?: string | null;
+  adminApplicationId?: string | null;
+  adminPolicyId?: string | null;
+  adminPolicyKind?: string | null;
+  fellowApplicationId?: string | null;
+  fellowPolicyId?: string | null;
+  fellowPolicyKind?: string | null;
+  desiredAdminCount: number;
+  desiredFellowCount: number;
+  lastBackupAt?: string | null;
+  adoptedAt?: string | null;
+  updatedAt: string;
+  configured: boolean;
+  adminHostname: string;
+  fellowHostname: string;
+  membershipReady: boolean;
 }
 
 export interface AccessGrant {
@@ -147,6 +200,7 @@ export interface AdminInstance {
   access?: AccessGrant;
   undo?: RestoreRecord;
   activeJob?: JobRecord;
+  cloudflareAccessStatus: CloudflareMembershipStatus;
 }
 
 export interface FellowSnapshot extends SnapshotMetadata {
@@ -226,7 +280,7 @@ export const webApi = {
   adminDelete: (id: string, acknowledge = false) => request<JobRecord>(`/admin/instances/${id}${acknowledgement(acknowledge)}`, { method: "DELETE" }),
   lifecycle: (scope: "admin" | "fellow", id: string | undefined, action: "start" | "stop" | "restart", acknowledge = false) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/lifecycle/${action}${acknowledgement(acknowledge)}` : `/fellow/lifecycle/${action}`, { method: "POST" }),
   adminPolicy: (id: string, body: Omit<InstancePolicy, "instanceId" | "updatedAt">) => request<InstancePolicy>(`/admin/instances/${id}/policy`, { method: "PUT", body: JSON.stringify(body) }),
-  rotateAccess: (id: string, assignedEmail: string, username?: string, expiresAt?: number, overrideReason?: string) => request<{ grant: AccessGrant; password: string; workspaceUrl: string; shownOnce: boolean }>(`/admin/instances/${id}/access`, { method: "POST", body: JSON.stringify({ assignedEmail, username, expiresAt, overrideReason }) }),
+  rotateAccess: (id: string, assignedEmail: string, username?: string, expiresAt?: number, overrideReason?: string) => request<{ grant: AccessGrant; password: string; workspaceUrl: string; shownOnce: boolean; cloudflareAccessStatus: CloudflareMembershipStatus }>(`/admin/instances/${id}/access`, { method: "POST", body: JSON.stringify({ assignedEmail, username, expiresAt, overrideReason }) }),
   revokeAccess: (id: string) => request<void>(`/admin/instances/${id}/access`, { method: "DELETE" }),
   finalize: (id: string, confirmations: FinalizeConfirmations, acknowledge = false) => request<JobRecord>(`/admin/instances/${id}/finalize`, { method: "POST", body: JSON.stringify({ acknowledgeActiveSession: acknowledge, ...confirmations }) }),
   revealCredentials: (id: string, currentPassword: string) => request<{ username: string; password: string; shownOnce: boolean }>(`/admin/instances/${id}/credentials/reveal`, { method: "POST", body: JSON.stringify({ currentPassword }) }),
@@ -237,6 +291,9 @@ export const webApi = {
   createAdmin: (email: string, displayName: string) => request<{ account: AdminAccount; temporaryPassword: string; shownOnce: boolean }>("/admin/admins", { method: "POST", body: JSON.stringify({ email, displayName }) }),
   setAdminActive: (id: string, active: boolean) => request<AdminAccount>(`/admin/admins/${id}`, { method: "PATCH", body: JSON.stringify({ active }) }),
   resetAdminPassword: (id: string) => request<{ account: AdminAccount; temporaryPassword: string; shownOnce: boolean }>(`/admin/admins/${id}/reset-password`, { method: "POST" }),
+  cloudflareSync: () => request<CloudflareSyncOverview>("/admin/cloudflare-sync"),
+  testCloudflareSync: () => request<CloudflareSyncPreview>("/admin/cloudflare-sync/test", { method: "POST" }),
+  retryCloudflareSync: () => request<CloudflareSyncOverview>("/admin/cloudflare-sync/retry", { method: "POST" }),
   adminSnapshots: (id: string) => request<SnapshotMetadata[]>(`/admin/instances/${id}/snapshots`),
   createSnapshot: (scope: "admin" | "fellow", id: string | undefined, body: { name: string; note: string; restartAfter: boolean; protected?: boolean; fellowVisible?: boolean; acknowledgeActiveSession?: boolean }) => request<JobRecord>(scope === "admin" ? `/admin/instances/${id}/snapshots` : "/fellow/snapshots", { method: "POST", body: JSON.stringify(body) }),
   updateSnapshot: (scope: "admin" | "fellow", id: string | undefined, snapshotId: string, body: object) => request<SnapshotMetadata>(scope === "admin" ? `/admin/instances/${id}/snapshots/${snapshotId}` : `/fellow/snapshots/${snapshotId}`, { method: "PATCH", body: JSON.stringify(body) }),

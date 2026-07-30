@@ -16,7 +16,7 @@ The controller uses a restricted Docker socket proxy instead of mounting `/var/r
 
 ## Public identity boundary
 
-Cloudflare Access protects both public hostnames. The demo uses one-time PIN email authentication and exact email-address Allow lists, not a shared domain suffix. The administrator application list should contain administrators only. The tester application list should contain the approved testers and administrators who need support access.
+Cloudflare Access protects both public hostnames. The demo uses one-time PIN email authentication and exact email-address Allow lists, not a shared domain suffix. In manage mode, the administrator policy is derived from active local administrators; the VM-access policy is their union with enabled, unexpired assignment emails. Application authorization remains narrower and VM-specific.
 
 Access is necessary but not the application's only identity check. For every protected request, the controller:
 
@@ -58,6 +58,16 @@ The bootstrap script creates a self-signed certificate for this address. A brows
 - The server demo uses 30-day application sessions to match the selected one-month Access demo period. Assignment expiration remains independently configurable and defaults to unlimited.
 
 The demo intentionally has one equal administrator role rather than granular RBAC. Adding an administrator grants full fleet, media, credential, snapshot, and assignment authority.
+
+## Cloudflare policy-management boundary
+
+Policy synchronization is disabled by default and supports a read-only Observe stage before Manage. The controller receives one Account-scoped token with only `Access: Apps and Policies: Edit`; it does not receive DNS, Tunnel, zone, billing, member, or general account-edit authority. The policy token is root-owned mode `0600` below the data root and is read from a file, never placed in Compose environment values.
+
+Automatic ownership is deliberately narrow. The controller discovers the two configured hostnames, validates their audience values when present, requires exactly one distinct exact-email Allow policy on each application, rejects extra attached policies, non-empty Exclude/Require, and every non-email selector, and refuses a reusable policy attached to multiple applications. On first adoption, every current policy member must already exist in local desired state. It saves both original JSON policy bodies before writing, updates VM access before administrator access, and reads both back before reporting Synced.
+
+After adoption, application/policy IDs and structural fingerprints are pinned. Name/email drift is reconciled; structural drift or an unexpected ID pauses writes. Retryable failures use bounded backoff. A local administrator or assignment mutation and its durable pending marker share one SQLite transaction, so the UI cannot report a local change without tracking the unsynchronized edge work.
+
+Revocation is fail-safe at the application layer: local authorization and local sessions are removed before Cloudflare is contacted. Existing Cloudflare Access sessions are not revoked by the reconciler. This means edge access may temporarily reach the application shell during an outage, but the revoked administrator/workspace cannot authenticate locally.
 
 ## Windows and desktop credentials
 
@@ -139,15 +149,15 @@ Ingress uses a separate read-only Docker socket proxy. The controller, guard, Gu
 
 ## Secret handling
 
-`deploy/.env`, `deploy/certs/`, the database, instance tree, and central media directory are ignored or external to Git. The bootstrap file is mode `0600`; secrets must not be pasted into tickets or shell transcripts.
+`deploy/.env`, `deploy/certs/`, the database, instance tree, central media directory, policy token, and policy backups are ignored or external to Git. The bootstrap file is mode `0600`; secrets and policy backups must not be pasted into tickets or shell transcripts.
 
 After first password change, remove `WINDOCKER_BOOTSTRAP_PASSWORD` from `.env` and recreate only the controller. The stored password hash remains. Do not rotate the master key or Guacamole secret as part of this cleanup.
 
-The tunnel token authorizes the connector and must be rotated in Cloudflare if exposed. Cloudflare audience tags are identifiers rather than passwords, but they should still be configuration, not hard-coded application behavior.
+The tunnel token authorizes the connector and must be rotated in Cloudflare if exposed. The separate policy API token authorizes reads/writes to Access applications and policies and must be revoked/rotated if exposed. Cloudflare audience tags and Account ID are identifiers rather than passwords, but they should still be configuration, not hard-coded application behavior.
 
 ## Audit scope
 
-The logical audit log records authentication outcomes, administrator changes, readiness overrides, credential reveals, media rescans, assignments, lifecycle mutations, snapshot actions, restore/undo, desktop launches, and relevant policy changes. It includes the verified email where available.
+The logical audit log records authentication outcomes, administrator changes, readiness overrides, credential reveals, media rescans, assignments, lifecycle mutations, snapshot actions, restore/undo, desktop launches, Cloudflare discovery/retry requests, and policy synchronization outcomes. It includes the verified email where available.
 
 Audit details exclude plaintext passwords, session tokens, master keys, tunnel tokens, and encrypted Guacamole payloads. Application logs and Docker logs remain operational artifacts with host-admin visibility.
 
@@ -160,6 +170,6 @@ Audit details exclude plaintext passwords, session tokens, master keys, tunnel t
 - Self-signed local fallback.
 - Presence is best effort.
 - Socket-proxy filtering does not make a multi-tenant Docker daemon a strong isolation boundary.
-- The fixed email list and one-month Access session are acceptable demo choices, not universal production defaults.
+- Exact-email Allow policies and the one-month Access session are acceptable demo choices, not universal production defaults.
 
 A production rollout should add a dedicated host or cluster boundary, organization SSO/MFA, short role-appropriate sessions, external secret management, off-host encrypted backups with restore drills, centralized audit export, monitoring/alerting, and a formal patch process.

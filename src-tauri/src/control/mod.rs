@@ -1,5 +1,6 @@
 mod access;
 mod auth;
+mod cloudflare;
 mod db;
 mod guacamole;
 mod jobs;

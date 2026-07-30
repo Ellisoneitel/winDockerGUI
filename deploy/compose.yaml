@@ -24,6 +24,10 @@ services:
       WINDOCKER_CF_TEAM_DOMAIN: ${WINDOCKER_CF_TEAM_DOMAIN:-https://ellisoneitel.cloudflareaccess.com}
       WINDOCKER_CF_ADMIN_AUD: ${WINDOCKER_CF_ADMIN_AUD:?set the admin Access application audience tag}
       WINDOCKER_CF_FELLOW_AUD: ${WINDOCKER_CF_FELLOW_AUD:?set the fellow Access application audience tag}
+      WINDOCKER_CF_SYNC_MODE: ${WINDOCKER_CF_SYNC_MODE:-disabled}
+      WINDOCKER_CF_ACCOUNT_ID: ${WINDOCKER_CF_ACCOUNT_ID:-}
+      WINDOCKER_CF_API_TOKEN_FILE: ${WINDOCKER_DATA_ROOT:-/var/lib/windocker-v21-demo}/secrets/cloudflare-access-policy-token
+      WINDOCKER_CF_SYNC_INTERVAL_SECONDS: ${WINDOCKER_CF_SYNC_INTERVAL_SECONDS:-60}
       WINDOCKER_TRUSTED_PROXY_CIDRS: 172.30.21.0/24
       WINDOCKER_LAN_CIDRS: ${WINDOCKER_LAN_CIDRS:-10.0.0.0/24,127.0.0.1/32}
       WINDOCKER_SECURE_COOKIE: "true"
